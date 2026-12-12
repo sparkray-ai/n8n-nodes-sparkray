@@ -45,10 +45,12 @@
 		"n8nNodesApiVersion": 1,
 		"strict": true,
 		"credentials": [
-			"dist/credentials/SparkRayApi.credentials.js"
+			"dist/credentials/SparkRayApi.credentials.js",
+			"dist/credentials/SparkRayWebhookApi.credentials.js"
 		],
 		"nodes": [
-			"dist/nodes/SparkRay/SparkRay.node.js"
+			"dist/nodes/SparkRay/SparkRay.node.js",
+			"dist/nodes/SparkRay/SparkRayTrigger.node.js"
 		]
 	},
 	"devDependencies": {
