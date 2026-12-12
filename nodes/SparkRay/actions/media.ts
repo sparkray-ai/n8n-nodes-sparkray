@@ -1,22 +1,18 @@
 import type { IDataObject, IExecuteFunctions, INodeExecutionData } from 'n8n-workflow';
 import { NodeOperationError } from 'n8n-workflow';
 
-import {
-	DEFAULT_MAX_COST_USD,
-	SERVER_WAIT_MODALITIES,
-	SERVER_WAIT_SECONDS,
-} from '../shared/constants';
 import type { ModelSchema } from '../shared/schema';
-import { isSettledForOutput } from '../shared/task';
 import { apiCall, apiError, apiRequest } from '../transport/api';
 import type { RunContext } from './common';
 import {
+	checkKeyLength,
 	collectInput,
 	downloadOutputs,
 	getModelDetail,
 	getModelId,
 	keyFor,
-	quoteWithinLimit,
+	quoteAndCheck,
+	spendPolicy,
 	taskFailedError,
 	waitDeadline,
 	waitForTask,
@@ -26,106 +22,105 @@ interface GenerateOptions {
 	binaryPropertyName?: string;
 	callbackUrl?: string;
 	downloadOutput?: boolean;
+	idempotencyKey?: string;
 	maxWaitTime?: number;
-	retentionSeconds?: number;
 	waitForCompletion?: boolean;
 }
 
-/** Image / Video / Audio > Generate: quote, check the limit, create the task, wait, download. */
+/** The Idempotency-Key header accepts at most 255 characters on create. */
+const CREATE_KEY_MAX = 255;
+
+/**
+ * Image / Video / Audio > Generate: quote (free), check the price against the limit, create the
+ * task with `expectedCost`, wait, download. Nothing is created when the price cannot be checked.
+ */
 export async function generate(
 	this: IExecuteFunctions,
 	itemIndex: number,
 	run: RunContext,
 ): Promise<INodeExecutionData[]> {
+	const policy = spendPolicy.call(this, itemIndex);
 	const modelId = getModelId.call(this, itemIndex);
 	const model = await getModelDetail.call(this, modelId, run, itemIndex);
 	const schema = model.inputSchema as ModelSchema | undefined;
 	const { input, fingerprint } = await collectInput.call(this, itemIndex, schema);
 
-	const maxCost = Number(this.getNodeParameter('maxCost', itemIndex, DEFAULT_MAX_COST_USD));
 	const options = this.getNodeParameter('generateOptions', itemIndex, {}) as GenerateOptions;
-	const callbackUrl = options.callbackUrl?.trim() || undefined;
+	const webhookUrl = options.callbackUrl?.trim() || undefined;
 	const wait = options.waitForCompletion !== false;
 	const binaryBase = options.binaryPropertyName?.trim() || 'data';
 
-	let quote = await quoteWithinLimit.call(this, itemIndex, modelId, input, maxCost);
+	const { expectedCost } = await quoteAndCheck.call(this, itemIndex, modelId, input, policy);
 
-	// The key covers what SparkRay compares (model, input, callback URL) plus where in the
-	// workflow this item is, with uploaded files identified by their bytes rather than by URI.
-	const idempotencyKey = keyFor.call(this, itemIndex, {
-		op: 'createTask',
-		model: modelId,
-		input: fingerprint,
-		callBackUrl: callbackUrl ?? null,
-	});
-	const headers: IDataObject = { 'Idempotency-Key': idempotencyKey };
-	const retention = Math.floor(Number(options.retentionSeconds) || 0);
-	if (retention > 0) {
-		headers['X-SparkRay-Retention'] = String(retention);
-	}
-	// Most image and audio models finish within a minute, so the API can hold the request open
-	// and answer with the finished task; video goes straight to polling.
-	const serverWait = wait && SERVER_WAIT_MODALITIES.has(String(model.modality));
-
-	let created: IDataObject | undefined;
-	for (let attempt = 0; attempt < 2 && created === undefined; attempt++) {
-		const body: IDataObject = {
+	// The key covers everything SparkRay compares (model, input, expectedCost, webhook URL) plus
+	// where in the workflow this item is, with uploaded files identified by their bytes.
+	const idempotencyKey = keyFor.call(
+		this,
+		itemIndex,
+		{
+			op: 'createTask',
 			model: modelId,
-			input,
-			quoteId: quote.quoteId,
-			expectedCost: quote.estimatedCost,
-		};
-		if (callbackUrl) {
-			body.callBackUrl = callbackUrl;
-		}
-		const result = await apiCall.call(this, 'POST', '/api/v1/jobs/createTask', {
-			qs: serverWait ? { wait: SERVER_WAIT_SECONDS } : undefined,
-			body,
-			headers,
-			timeoutMs: serverWait ? (SERVER_WAIT_SECONDS + 40) * 1000 : 60_000,
-			retryConflictOnce: true,
+			input: fingerprint,
+			expectedCost,
+			webhookUrl: webhookUrl ?? null,
+		},
+		options.idempotencyKey,
+	);
+	checkKeyLength.call(this, idempotencyKey, CREATE_KEY_MAX, itemIndex);
+
+	const body: IDataObject = { model: modelId, input, expectedCost };
+	if (webhookUrl) {
+		body.webhookUrl = webhookUrl;
+	}
+	// Resent on network errors, 429 and 5xx under the same key, so the server returns the task it
+	// may already have created instead of a second one. A 409 (price changed, or this key used for
+	// a different request) is final: nothing is resubmitted.
+	const result = await apiCall.call(this, 'POST', '/v1/tasks', {
+		body,
+		headers: { 'Idempotency-Key': idempotencyKey },
+		capability: 'run_models',
+	});
+	if (!result.ok) {
+		const error = apiError(
+			this,
+			result,
+			itemIndex,
+			result.networkError !== undefined
+				? 'The task may or may not have been created. Running the node again within this execution (Retry On Fail) sends the same Idempotency-Key, which returns the existing task instead of creating a second one.'
+				: undefined,
+		);
+		error.context.idempotencyKey = idempotencyKey;
+		throw error;
+	}
+	const created = result.data;
+	const taskId = String(created.taskId ?? created.id ?? '');
+	if (!taskId) {
+		throw new NodeOperationError(this.getNode(), 'SparkRay accepted the task but returned no task ID', {
+			itemIndex,
 		});
-		if (result.ok) {
-			created = result.data;
-		} else if (result.code === 40901 && attempt === 0) {
-			// The price moved between quote and submit. Quote again (the limit is checked again)
-			// and resend under the same key, so a task the server did accept is recovered rather
-			// than created twice.
-			quote = await quoteWithinLimit.call(this, itemIndex, modelId, input, maxCost);
-		} else {
-			throw apiError(this, result, itemIndex);
-		}
 	}
-	if (created === undefined) {
-		throw new NodeOperationError(this.getNode(), 'The task could not be created', { itemIndex });
-	}
-
-	const estimatedCost = created.estimatedCost ?? quote.estimatedCost;
-	const taskId = String(created.taskId ?? '');
 	if (!wait) {
-		return [{ json: { ...created, model: created.model ?? modelId, estimatedCost } }];
+		return [{ json: { ...created, taskId, model: created.model ?? modelId } }];
 	}
 
-	const task = isSettledForOutput(created)
-		? created
-		: await waitForTask.call(
-				this,
-				taskId,
-				waitDeadline(Number(options.maxWaitTime) || 0, created, model),
-				itemIndex,
-			);
+	const task = await waitForTask.call(
+		this,
+		taskId,
+		waitDeadline(Number(options.maxWaitTime) || 0, created),
+		itemIndex,
+	);
 	if (task.state !== 'succeeded') {
 		throw taskFailedError.call(this, task, itemIndex);
 	}
-	const json: IDataObject = { ...task, estimatedCost: task.estimatedCost ?? estimatedCost };
+	const json: IDataObject = { ...task, estimatedCost: created.estimatedCost ?? null };
 	if (options.downloadOutput === false) {
 		return [{ json }];
 	}
 	const binary = await downloadOutputs.call(this, task, binaryBase, itemIndex);
-	return [{ json, binary }];
+	return Object.keys(binary).length > 0 ? [{ json, binary }] : [{ json }];
 }
 
-/** Model > Get Quote: the exact price of a request, without creating anything. */
+/** Model > Get Quote: what a request would reserve, without creating or reserving anything. */
 export async function getQuote(
 	this: IExecuteFunctions,
 	itemIndex: number,
@@ -142,8 +137,8 @@ export async function getQuote(
 		this,
 		'POST',
 		'/api/v1/jobs/quote',
-		{ body: { model: modelId, input } },
+		{ body: { model: modelId, input }, capability: 'run_models' },
 		itemIndex,
 	);
-	return [{ json: { model: modelId, ...quote, input } }];
+	return [{ json: { ...quote, model: quote.model ?? modelId, input } }];
 }

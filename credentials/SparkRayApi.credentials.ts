@@ -51,11 +51,33 @@ export class SparkRayApi implements ICredentialType {
 		},
 	};
 
+	/**
+	 * The model list is free, read-only and needs no key permission, so it checks the key itself
+	 * without depending on what the key is allowed to do.
+	 */
 	test: ICredentialTestRequest = {
 		request: {
 			baseURL: '={{$credentials.baseUrl}}',
-			url: '/api/v1/chat/credit',
+			url: '/v1/models',
 			method: 'GET',
 		},
+		rules: [
+			{
+				type: 'responseCode',
+				properties: {
+					value: 401,
+					message:
+						'The API key was rejected: it is mistyped, revoked or expired, or the account is inactive. Keys are managed at https://sparkray.ai/console/keys.',
+				},
+			},
+			{
+				type: 'responseCode',
+				properties: {
+					value: 403,
+					message:
+						"The key is valid but this request was refused, usually because the key's IP allowlist does not include this n8n instance.",
+				},
+			},
+		],
 	};
 }

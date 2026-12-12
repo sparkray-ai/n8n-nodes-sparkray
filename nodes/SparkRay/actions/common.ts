@@ -8,31 +8,38 @@ import { jsonParse, NodeOperationError } from 'n8n-workflow';
 
 import {
 	DEADLINE_GRACE_SECONDS,
-	FALLBACK_TASK_TIMEOUT_SECONDS,
+	DEFAULT_MAX_COST_USD,
 	POLL_FACTOR,
 	POLL_INITIAL_MS,
 	POLL_MAX_MS,
+	TASK_LIFETIME_SECONDS,
 } from '../shared/constants';
 import { idempotencyKey, sha256Hex } from '../shared/idempotency';
 import { normalizeContentType } from '../shared/media';
-import { checkQuoteLimit, formatUsd } from '../shared/quote';
+import type { SpendCheck, SpendPolicy } from '../shared/quote';
+import { checkPolicy, checkSpend, formatUsd } from '../shared/quote';
 import type { ModelSchema } from '../shared/schema';
 import { buildInput, mediaFields, missingRequiredMedia } from '../shared/schema';
 import {
 	binaryKeyFor,
 	extensionForMime,
+	isDownloadable,
 	isSettledForOutput,
 	outputAssets,
 	taskFailureHint,
 } from '../shared/task';
+import type { ApiResult } from '../transport/api';
 import {
 	accountFingerprint,
 	apiCall,
 	apiError,
 	apiRequest,
 	cancellableSleep,
+	classifyError,
+	createDownloadUrl,
 	downloadFile,
 	modelPath,
+	taskPath,
 	uploadFile,
 } from '../transport/api';
 
@@ -265,34 +272,85 @@ export async function collectInput(
 
 // -- Price ------------------------------------------------------------------
 
-export async function quoteWithinLimit(
+/** The spend policy of a paid operation; refuses at once when no usable limit is set. */
+export function spendPolicy(this: IExecuteFunctions, itemIndex: number): SpendPolicy {
+	const policy: SpendPolicy = {
+		allowAnyPrice: this.getNodeParameter('allowAnyPrice', itemIndex, false) === true,
+		maxCostUsd: this.getNodeParameter('maxCost', itemIndex, DEFAULT_MAX_COST_USD),
+	};
+	const check = checkPolicy(policy);
+	if (!check.ok) {
+		throw spendRefusedError.call(this, check, itemIndex);
+	}
+	return policy;
+}
+
+function spendRefusedError(
+	this: IExecuteFunctions,
+	check: Extract<SpendCheck, { ok: false }>,
+	itemIndex: number,
+): NodeOperationError {
+	const description =
+		check.refusal === 'over_limit'
+			? 'Raise "Max Cost per Item (USD)" to allow it, or change what drives the price (duration, resolution, number of outputs).'
+			: check.refusal === 'no_limit'
+				? 'Every paid run needs a limit, or an explicit "Allow Any Price".'
+				: 'A usable quote is required before anything is created. Run the node again later.';
+	const error = new NodeOperationError(this.getNode(), check.message, { itemIndex, description });
+	error.context.spendRefusal = check.refusal;
+	return error;
+}
+
+/**
+ * Quote (free, creates nothing), then apply the spend guard. Any failure to get a usable price
+ * blocks the spend. Returns the quote and the exact amount to send as `expectedCost`.
+ */
+export async function quoteAndCheck(
 	this: IExecuteFunctions,
 	itemIndex: number,
 	modelId: string,
 	input: IDataObject,
-	maxCostUsd: number,
-): Promise<IDataObject> {
-	const quote = await apiRequest.call(
-		this,
-		'POST',
-		'/api/v1/jobs/quote',
-		{ body: { model: modelId, input } },
-		itemIndex,
-	);
-	const check = checkQuoteLimit(quote, maxCostUsd);
-	if (!check.ok) {
-		throw new NodeOperationError(this.getNode(), check.message, {
+	policy: SpendPolicy,
+): Promise<{ quote: IDataObject; expectedCost: string }> {
+	const result = await apiCall.call(this, 'POST', '/api/v1/jobs/quote', {
+		body: { model: modelId, input },
+		capability: 'run_models',
+	});
+	if (!result.ok) {
+		const error = apiError(
+			this,
+			result,
 			itemIndex,
-			description:
-				'Raise "Max Cost per Item (USD)" to allow it, or change what drives the price (duration, resolution, number of outputs).',
-		});
+			'The price could not be checked, so nothing was created or charged.',
+		);
+		error.context.spendRefusal = 'quote_failed';
+		throw error;
 	}
-	return quote;
+	const check = checkSpend(result.data, policy);
+	if (!check.ok) {
+		throw spendRefusedError.call(this, check, itemIndex);
+	}
+	return { quote: result.data, expectedCost: check.expectedCost };
 }
 
 // -- Idempotency ----------------------------------------------------------------
 
-export function keyFor(this: IExecuteFunctions, itemIndex: number, request: unknown): string {
+/**
+ * The Idempotency-Key of one paid create. A custom key (an option) wins; otherwise the key is
+ * derived from the execution, node, run index, item index and the request itself, so n8n's
+ * "Retry On Fail" and the node's own network retries reuse it, while a changed request, another
+ * item, another loop pass or a new execution gets a new one.
+ */
+export function keyFor(
+	this: IExecuteFunctions,
+	itemIndex: number,
+	request: unknown,
+	customKey?: string,
+): string {
+	const custom = customKey?.trim();
+	if (custom) {
+		return custom;
+	}
 	let runIndex = 0;
 	try {
 		const proxyRunIndex = this.getWorkflowDataProxy(itemIndex).$thisRunIndex;
@@ -312,26 +370,63 @@ export function keyFor(this: IExecuteFunctions, itemIndex: number, request: unkn
 	});
 }
 
+export function checkKeyLength(
+	this: IExecuteFunctions,
+	key: string,
+	max: number,
+	itemIndex: number,
+): void {
+	if (key.length > max) {
+		throw new NodeOperationError(
+			this.getNode(),
+			`The Idempotency Key is ${key.length} characters; SparkRay accepts at most ${max} here`,
+			{ itemIndex },
+		);
+	}
+}
+
 // -- Waiting ----------------------------------------------------------------------
 
-/** When to stop waiting: the user's limit, or the task's own deadline plus a grace period. */
-export function waitDeadline(
-	maxWaitSeconds: number,
-	task: IDataObject,
-	model?: IDataObject,
-	now = Date.now(),
-): number {
+/** When to stop waiting: the user's limit, or the task's own deadline plus a 60 s grace. */
+export function waitDeadline(maxWaitSeconds: number, task: IDataObject, now = Date.now()): number {
 	if (maxWaitSeconds > 0) {
 		return now + maxWaitSeconds * 1000;
 	}
-	const deadlineAt = typeof task.deadlineAt === 'string' ? Date.parse(task.deadlineAt) : Number.NaN;
-	if (Number.isFinite(deadlineAt)) {
-		return Math.max(deadlineAt, now) + DEADLINE_GRACE_SECONDS * 1000;
+	let deadlineAt = typeof task.deadlineAt === 'string' ? Date.parse(task.deadlineAt) : Number.NaN;
+	if (!Number.isFinite(deadlineAt)) {
+		const createdAt = typeof task.createdAt === 'string' ? Date.parse(task.createdAt) : Number.NaN;
+		deadlineAt = (Number.isFinite(createdAt) ? createdAt : now) + TASK_LIFETIME_SECONDS * 1000;
 	}
-	const timeout = Number(model?.taskTimeoutSeconds) || FALLBACK_TASK_TIMEOUT_SECONDS;
-	return now + (timeout + DEADLINE_GRACE_SECONDS) * 1000;
+	return Math.max(deadlineAt, now) + DEADLINE_GRACE_SECONDS * 1000;
 }
 
+function stillRunningError(
+	this: IExecuteFunctions,
+	taskId: string,
+	lastState: string,
+	itemIndex: number,
+	stopped: boolean,
+): NodeOperationError {
+	const error = new NodeOperationError(
+		this.getNode(),
+		stopped
+			? `Stopped waiting for task ${taskId}`
+			: `Task ${taskId} did not finish within the wait time`,
+		{
+			itemIndex,
+			description: `The task keeps running on SparkRay${lastState ? ` (last state: ${lastState})` : ''} and is billed normally. Do not resubmit it: fetch the result later with Task > Get and task ID ${taskId}, or raise "Max Wait Time".`,
+		},
+	);
+	error.context.taskId = taskId;
+	error.context.waitTimeout = true;
+	return error;
+}
+
+/**
+ * Poll GET /v1/tasks/{id}: start at 2 s, back off to 5 s, stop on a terminal state (with every
+ * pending output file resolved). A queued or running task with `review_pending` is being verified
+ * and is simply polled further. Network errors, 429 and 5xx count as "not yet" within the deadline.
+ */
 export async function waitForTask(
 	this: IExecuteFunctions,
 	taskId: string,
@@ -339,46 +434,42 @@ export async function waitForTask(
 	itemIndex: number,
 ): Promise<IDataObject> {
 	let interval = POLL_INITIAL_MS;
+	let lastState = '';
 	for (;;) {
-		const result = await apiCall.call(this, 'GET', '/api/v1/jobs/recordInfo', {
-			qs: { taskId },
+		const result: ApiResult = await apiCall.call(this, 'GET', taskPath(taskId), {
+			retry: 'none',
+			capability: 'read_tasks',
 		});
 		if (result.ok) {
-			// Terminal, with every output file that will ever have a URL already carrying one.
+			lastState = typeof result.data.state === 'string' ? result.data.state : lastState;
 			if (isSettledForOutput(result.data)) {
 				return result.data;
 			}
-		} else if (
-			result.status > 0 &&
-			result.status < 500 &&
-			result.status !== 408 &&
-			result.status !== 429
-		) {
-			// A 4xx other than a rate limit will not fix itself by polling again.
-			throw apiError(this, result, itemIndex);
+		} else {
+			const kind = classifyError(result);
+			const transient =
+				kind === 'network' ||
+				kind === 'rate_limited' ||
+				kind === 'unavailable' ||
+				kind === 'server_error' ||
+				kind === 'pricing_unavailable';
+			if (!transient) {
+				const error = apiError(this, result, itemIndex);
+				error.context.taskId = taskId;
+				throw error;
+			}
 		}
-		// One failed poll is not a failed task: keep polling while the budget lasts.
 		if (Date.now() + interval > deadlineMs) {
-			throw new NodeOperationError(
-				this.getNode(),
-				`Task ${taskId} did not finish within the wait time`,
-				{
-					itemIndex,
-					description: `It may still be running on SparkRay and is charged if it succeeds. Do not resubmit it; fetch the result later with Task > Get and task ID ${taskId}, or raise "Max Wait Time".`,
-				},
-			);
+			throw stillRunningError.call(this, taskId, lastState, itemIndex, false);
 		}
 		if (!(await cancellableSleep(this, interval))) {
-			throw new NodeOperationError(this.getNode(), `Stopped waiting for task ${taskId}`, {
-				itemIndex,
-				description:
-					'The task keeps running on SparkRay and is charged if it succeeds. Fetch it later with Task > Get.',
-			});
+			throw stillRunningError.call(this, taskId, lastState, itemIndex, true);
 		}
 		interval = Math.min(interval * POLL_FACTOR, POLL_MAX_MS);
 	}
 }
 
+/** A failed, expired or canceled task, with its code, message, settled flag and cost. */
 export function taskFailedError(
 	this: IExecuteFunctions,
 	task: IDataObject,
@@ -390,15 +481,29 @@ export function taskFailedError(
 		typeof task.errorMessage === 'string' && task.errorMessage
 			? task.errorMessage
 			: `the task ended as ${String(task.state)}`;
+	const cost =
+		task.cost !== undefined && task.cost !== null
+			? ` ${task.settled === true ? 'Final charge' : 'Currently reserved'}: ${formatUsd(task.cost)}.`
+			: '';
 	const error = new NodeOperationError(this.getNode(), `${code}: ${message}`, {
 		itemIndex,
-		description: `${taskFailureHint(task.errorCode)} Task ID: ${String(task.taskId ?? '')}.`,
+		description: `${taskFailureHint(task.errorCode)}${cost} Task ID: ${String(task.taskId ?? '')}.`,
 	});
-	error.context.taskId = task.taskId;
+	Object.assign(error.context, {
+		taskId: task.taskId,
+		state: task.state,
+		errorCode: task.errorCode ?? null,
+		errorMessage: task.errorMessage ?? null,
+		settled: task.settled ?? null,
+		cost: task.cost ?? null,
+	});
 	return error;
 }
 
-/** Download every finished output file into n8n binary fields: data, data_1, data_2... */
+/**
+ * Download every output file into n8n binary fields: data, data_1, data_2... An entry's own link
+ * is tried first; when it is missing or has expired, a fresh one is requested by output key.
+ */
 export async function downloadOutputs(
 	this: IExecuteFunctions,
 	task: IDataObject,
@@ -406,20 +511,50 @@ export async function downloadOutputs(
 	itemIndex: number,
 ): Promise<IBinaryKeyData> {
 	const binary: IBinaryKeyData = {};
-	const taskId = String(task.taskId ?? 'output');
+	if (!isDownloadable(task)) {
+		return binary;
+	}
+	const taskId = String(task.taskId ?? '');
 	let index = 0;
 	for (const asset of outputAssets(task)) {
-		if (typeof asset.url !== 'string' || !asset.url) {
+		if (asset.pending === true || asset.unavailable === true) {
 			continue;
 		}
-		const { data, contentType } = await downloadFile.call(this, asset.url, itemIndex);
+		const key = typeof asset.key === 'string' ? asset.key : '';
+		let result =
+			typeof asset.url === 'string' && asset.url
+				? await downloadFile.call(this, asset.url)
+				: undefined;
+		if ((!result || !('data' in result)) && key && taskId) {
+			result = await downloadFile.call(
+				this,
+				await createDownloadUrl.call(this, taskId, key, itemIndex),
+			);
+		}
+		if (!result) {
+			continue;
+		}
+		if (!('data' in result)) {
+			const error = new NodeOperationError(
+				this.getNode(),
+				result.status
+					? `Downloading the result failed with HTTP ${result.status}`
+					: `Downloading the result failed: ${result.error ?? 'network error'}`,
+				{
+					itemIndex,
+					description: `Result links are short-lived. Run Task > Download Output with task ID ${taskId} to fetch the files again.`,
+				},
+			);
+			error.context.taskId = taskId;
+			throw error;
+		}
 		const mime =
 			(typeof asset.mime === 'string' && asset.mime) ||
-			contentType.split(';')[0] ||
+			result.contentType.split(';')[0] ||
 			'application/octet-stream';
-		const fileName = `${taskId}${index > 0 ? `-${index}` : ''}.${extensionForMime(mime)}`;
+		const fileName = `${taskId || 'output'}${index > 0 ? `-${index}` : ''}.${extensionForMime(mime)}`;
 		binary[binaryKeyFor(binaryBase, index)] = await this.helpers.prepareBinaryData(
-			data,
+			result.data,
 			fileName,
 			mime,
 		);

@@ -13,12 +13,13 @@ import { sha256Hex } from '../shared/idempotency';
 
 export type ApiContext = IExecuteFunctions | ILoadOptionsFunctions;
 
-const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504]);
-const RETRYABLE_CODES = new Set([429, 500, 50301]);
-// 50302 rides on a 503, but resending under the same Idempotency-Key only replays the recorded
-// failure, so it is checked before the status code.
-const NON_RETRYABLE_CODES = new Set([50302]);
-const MAX_RETRIES = 3;
+/** Automatic retries after the first attempt (CONTRACT: bounded, default 2). */
+export const MAX_RETRIES = 2;
+const BACKOFF_BASE_MS = 500;
+const BACKOFF_CAP_MS = 8000;
+/** A Retry-After longer than this is surfaced as an error instead of slept through. */
+const MAX_RETRY_AFTER_SECONDS = 60;
+const TRANSIENT_HTTP = new Set([500, 502, 503, 504]);
 
 const REQUEST_TIMEOUT_MS = 60_000;
 const UPLOAD_TIMEOUT_MS = 600_000;
@@ -26,47 +27,50 @@ const DOWNLOAD_TIMEOUT_MS = 900_000;
 const CHAT_TIMEOUT_MS = 600_000;
 
 /**
- * What to do about a business code. Branch on the code, never on the message: messages follow
- * the account's API error language, codes never change.
+ * Which failures are resent automatically.
+ * - `safe`: network errors, 429 and 500/502/503/504. For reads, quotes, the idempotent purge, and
+ *   creates that carry an Idempotency-Key (every resend reuses the same key).
+ * - `rateLimit`: only a 429 rate limit. For calls the API does not deduplicate (chat completions),
+ *   where any other resend could be a second paid request.
+ * - `none`: never.
+ * 402, 403, 404, 409 and other 4xx are never resent, and neither is "too many active tasks".
  */
-export const RECOVERY_BY_CODE: Record<number, string> = {
-	401: 'Check the API key in the SparkRay credential. Keys are managed at https://sparkray.ai/console/keys.',
-	402: 'The account balance is too low for this request. Add funds in the SparkRay console, then run the node again.',
-	40201:
-		'The account balance is too low for this request. Add funds in the SparkRay console, then run the node again.',
-	40003:
-		'The uploaded file did not match its upload ticket. Run the node again to upload it again.',
-	40004:
-		'No deployment serves this parameter combination. Change the parameter named in the message, or pick another model.',
-	40310:
-		'Your SparkRay account has not verified its email address yet. Open the verification link sent at sign-up, then run the node again.',
-	409: 'This item was already submitted in this execution with a different request (for example, an input file was uploaded again), or by another API key. Nothing new was charged. Find the first task in the SparkRay console under Logs.',
-	40901:
-		'The price changed before the task was created. Run the node again to accept the new price.',
-	429: 'Too many requests. Wait a moment and run the node again.',
-	50301: 'This model has no usable deployment right now. Try again later or pick another model.',
-	50302: 'The generation failed upstream and was refunded. Run the node again.',
-};
+export type RetryPolicy = 'safe' | 'rateLimit' | 'none';
 
 export interface ApiCallOptions {
 	qs?: IDataObject;
 	body?: IDataObject;
 	headers?: IDataObject;
 	timeoutMs?: number;
-	/** Resend on network errors, 408/429/5xx and retryable business codes. Default true. */
-	retry?: boolean;
-	/** createTask only: one of the three 409 answers is a transient race worth a single resend. */
-	retryConflictOnce?: boolean;
+	/** Default `safe`. */
+	retry?: RetryPolicy;
+	/** The key permission this route needs, named in the error when the key lacks it. */
+	capability?: string;
 }
 
+/**
+ * One answer from either dialect: the `/api/v1` envelope ({code,msg,data,request_id}) or the
+ * `/v1` bare body with {error:{message,type,code}} on failure.
+ */
 export interface ApiResult {
 	ok: boolean;
 	status: number;
+	/** Numeric business code of the envelope dialect (200, 40201, 40901...). */
 	code?: number;
+	/** String code of the `/v1` dialect (invalid_api_key, task_creation_failed...). */
+	errorCode?: string;
+	/** Error type of the `/v1` dialect (authentication_error, api_error...). */
+	errorType?: string;
+	/** Machine reason of the envelope dialect (`data.reason`). */
+	reason?: string;
 	message: string;
 	requestId: string;
+	/** Envelope `data`, or the whole bare body. */
 	data: IDataObject;
 	headers: IDataObject;
+	capability?: string;
+	/** Set when no HTTP answer arrived at all. */
+	networkError?: string;
 }
 
 interface FullResponse {
@@ -107,23 +111,40 @@ export async function cancellableSleep(context: ApiContext, ms: number): Promise
 	return !signal?.aborted;
 }
 
-function retryDelayMs(attempt: number, retryAfterSeconds?: number): number {
-	const exponential = Math.min(500 * 2 ** attempt, 8000) * (0.8 + Math.random() * 0.4);
-	return Math.max(exponential, (retryAfterSeconds ?? 0) * 1000);
-}
-
-function retryAfterOf(headers: IDataObject): number | undefined {
-	const raw = headers['retry-after'];
-	const value = Number(Array.isArray(raw) ? raw[0] : raw);
-	return Number.isFinite(value) && value >= 0 ? Math.min(value, 60) : undefined;
+/** Exponential backoff with jitter: base 0.5 s, doubling, capped at 8 s. */
+export function backoffMs(attempt: number, random: () => number = Math.random): number {
+	const exponential = Math.min(BACKOFF_BASE_MS * 2 ** attempt, BACKOFF_CAP_MS);
+	return Math.round(exponential * (0.5 + random() * 0.5));
 }
 
 function headerValue(headers: IDataObject, name: string): string {
-	const raw = headers[name.toLowerCase()];
+	const wanted = name.toLowerCase();
+	let raw = headers[wanted];
+	if (raw === undefined) {
+		for (const [key, value] of Object.entries(headers)) {
+			if (key.toLowerCase() === wanted) {
+				raw = value;
+				break;
+			}
+		}
+	}
 	if (Array.isArray(raw)) {
 		return raw.map(String).join(', ');
 	}
 	return typeof raw === 'string' || typeof raw === 'number' ? String(raw) : '';
+}
+
+/** Retry-After in seconds (delta-seconds or an HTTP date), or undefined when absent / unreadable. */
+export function retryAfterSeconds(headers: IDataObject, now = Date.now()): number | undefined {
+	const raw = headerValue(headers, 'retry-after').trim();
+	if (!raw) {
+		return undefined;
+	}
+	if (/^\d+$/.test(raw)) {
+		return Number(raw);
+	}
+	const at = Date.parse(raw);
+	return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : undefined;
 }
 
 export async function resolveBaseUrl(this: ApiContext): Promise<string> {
@@ -142,9 +163,262 @@ export async function accountFingerprint(this: ApiContext): Promise<string> {
 	return sha256Hex(`${base}\n${String(credentials.apiKey ?? '')}`).slice(0, 32);
 }
 
+// -- Error classification -------------------------------------------------------------------
+
+export type ErrorKind =
+	| 'invalid_key'
+	| 'permission'
+	| 'model_not_allowed'
+	| 'ip_not_allowed'
+	| 'insufficient_balance'
+	| 'spend_cap'
+	| 'price_changed'
+	| 'idempotency_conflict'
+	| 'conflict'
+	| 'too_many_active_tasks'
+	| 'rate_limited'
+	| 'pricing_unavailable'
+	| 'unavailable'
+	| 'not_found'
+	| 'gone'
+	| 'too_large'
+	| 'unsupported_parameter'
+	| 'bad_request'
+	| 'server_error'
+	| 'network'
+	| 'unknown';
+
 /**
- * Call an endpoint that answers with the {code, msg, data, request_id} envelope. HTTP and
- * business failures come back as { ok: false }; only an unreachable API throws.
+ * What a failed call means. Business codes and `/v1` codes come first; for `POST /v1/tasks`,
+ * which only keeps the HTTP status, the stable English messages refine the class.
+ */
+export function classifyError(result: ApiResult): ErrorKind {
+	if (result.networkError !== undefined) {
+		return 'network';
+	}
+	const message = result.message.toLowerCase();
+	switch (result.code) {
+		case 40004:
+			return 'unsupported_parameter';
+		case 40201:
+			return 'insufficient_balance';
+		case 40202:
+			return 'spend_cap';
+		case 40301:
+			return 'model_not_allowed';
+		case 40302:
+			return 'ip_not_allowed';
+		case 40901:
+			return 'price_changed';
+		case 42901:
+			return 'too_many_active_tasks';
+	}
+	switch (result.errorCode) {
+		case 'invalid_api_key':
+			return 'invalid_key';
+		case 'spend_cap_exceeded':
+			return 'spend_cap';
+		case 'rate_limit_exceeded':
+			return 'rate_limited';
+		case 'model_not_found':
+		case 'not_found':
+			return 'not_found';
+	}
+	const status = result.status;
+	if (status === 401) {
+		return 'invalid_key';
+	}
+	if (status === 402) {
+		return message.includes('spend cap') ? 'spend_cap' : 'insufficient_balance';
+	}
+	if (status === 403) {
+		if (message.includes('model not allowed')) {
+			return 'model_not_allowed';
+		}
+		return 'permission';
+	}
+	if (status === 404) {
+		return 'not_found';
+	}
+	if (status === 409) {
+		if (message.includes('review the updated price')) {
+			return 'price_changed';
+		}
+		if (message.includes('new idempotency key') || message.includes('idempotency')) {
+			return 'idempotency_conflict';
+		}
+		return 'conflict';
+	}
+	if (status === 410) {
+		return 'gone';
+	}
+	if (status === 413) {
+		return 'too_large';
+	}
+	if (status === 429) {
+		return message.includes('too many active tasks') ? 'too_many_active_tasks' : 'rate_limited';
+	}
+	if (status === 503) {
+		return message.includes('pricing is temporarily unavailable')
+			? 'pricing_unavailable'
+			: 'unavailable';
+	}
+	if (status === 502 || status === 504) {
+		return 'unavailable';
+	}
+	if (status >= 500) {
+		return 'server_error';
+	}
+	if (status === 400) {
+		return 'bad_request';
+	}
+	return 'unknown';
+}
+
+const CONSOLE_KEYS = 'https://sparkray.ai/console/keys';
+
+/** What to do about each class of failure. Never suggests adding funds for a permission problem. */
+export function recoveryHint(kind: ErrorKind, capability?: string): string {
+	switch (kind) {
+		case 'invalid_key':
+			return `The API key was rejected: it is missing, mistyped, revoked or expired, or the account is inactive. Check the key in the SparkRay credential; keys are managed at ${CONSOLE_KEYS}.`;
+		case 'permission':
+			return capability
+				? `This API key lacks the ${capability} permission (or the request came from an IP address the key does not allow). Enable it for the key at ${CONSOLE_KEYS}.`
+				: `This API key is not allowed to do this, or the request came from an IP address the key does not allow. Check the key's permissions at ${CONSOLE_KEYS}.`;
+		case 'model_not_allowed':
+			return `This API key is not allowed to use this model. Allow the model for the key at ${CONSOLE_KEYS}, or pick another model.`;
+		case 'ip_not_allowed':
+			return `This API key does not accept requests from the IP address of this n8n instance. Update the key's IP allowlist at ${CONSOLE_KEYS}.`;
+		case 'insufficient_balance':
+			return 'The account balance is too low for this request. Add funds in the SparkRay console, then run the node again. Nothing was created.';
+		case 'spend_cap':
+			return 'A spend cap of this key or workspace is reached. Raise the cap in the SparkRay console or wait for the period to reset. Nothing was created.';
+		case 'price_changed':
+			return 'The price went up after the quote, so SparkRay refused to create the task and nothing was charged. The node never resubmits at a higher price: get a new quote, check it, and run the node again.';
+		case 'idempotency_conflict':
+			return 'This Idempotency-Key was already used for a different request (for example a changed input or price). Nothing new was created. A changed request needs a new key: run the workflow again as a new execution, or change the custom Idempotency Key.';
+		case 'conflict':
+			return 'The request conflicts with the current state of the task. Nothing new was created.';
+		case 'too_many_active_tasks':
+			return 'Too many tasks of this account are running. This clears only when a running task finishes; run the node again later.';
+		case 'rate_limited':
+			return 'Too many requests. Wait a moment and run the node again.';
+		case 'pricing_unavailable':
+			return 'Pricing is temporarily unavailable, so nothing was created. Run the node again shortly.';
+		case 'unavailable':
+			return 'SparkRay or this model is temporarily unavailable. Run the node again shortly.';
+		case 'not_found':
+			return 'Not found. A task is only visible to the API key that created it.';
+		case 'gone':
+			return 'The output is no longer available: it was deleted or its retention period ended.';
+		case 'too_large':
+			return 'The file is larger than SparkRay accepts for this upload.';
+		case 'unsupported_parameter':
+			return 'No deployment serves this parameter combination. Change the parameter named in the message, or pick another model.';
+		case 'bad_request':
+			return 'SparkRay rejected the request parameters. The message names the problem.';
+		case 'server_error':
+			return 'SparkRay answered with a server error. Run the node again shortly.';
+		case 'network':
+			return 'No answer arrived from SparkRay. A proxy or firewall between n8n and the API may be blocking it.';
+		default:
+			return '';
+	}
+}
+
+// -- Calls -------------------------------------------------------------------------------------
+
+function parseBody(body: unknown): unknown {
+	if (Buffer.isBuffer(body)) {
+		body = body.toString('utf8');
+	}
+	if (typeof body === 'string') {
+		try {
+			return JSON.parse(body);
+		} catch {
+			return undefined;
+		}
+	}
+	return body;
+}
+
+/** Read one HTTP answer of either dialect into an ApiResult. */
+export function readResponse(
+	path: string,
+	status: number,
+	headers: IDataObject,
+	rawBody: unknown,
+	capability?: string,
+): ApiResult {
+	const body = parseBody(rawBody);
+	const object = isObject(body) ? body : undefined;
+	const errorObject = object && isObject(object.error) ? object.error : undefined;
+	const envelope =
+		object && typeof object.code === 'number' && !errorObject ? object : undefined;
+	const bareSurface = path.startsWith('/v1/');
+	const success2xx = status >= 200 && status < 300;
+	const ok = bareSurface
+		? success2xx && object !== undefined && !errorObject
+		: success2xx && envelope !== undefined && envelope.code === 200;
+
+	let message = '';
+	if (!ok) {
+		if (errorObject && typeof errorObject.message === 'string') {
+			message = errorObject.message;
+		} else if (envelope && typeof envelope.msg === 'string') {
+			message = envelope.msg;
+		}
+		if (!message) {
+			message = object
+				? `SparkRay request failed with HTTP ${status}`
+				: `SparkRay answered HTTP ${status} with a body that is not JSON; a proxy between n8n and the API may be intercepting the request`;
+		}
+	}
+	const envelopeData = envelope && isObject(envelope.data) ? envelope.data : undefined;
+	const reason =
+		envelopeData && typeof envelopeData.reason === 'string' ? envelopeData.reason : undefined;
+	const requestId =
+		(envelope && typeof envelope.request_id === 'string' && envelope.request_id) ||
+		headerValue(headers, 'x-sparkray-request-id') ||
+		headerValue(headers, 'x-request-id');
+
+	return {
+		ok,
+		status,
+		code: envelope ? (envelope.code as number) : undefined,
+		errorCode:
+			errorObject && typeof errorObject.code === 'string' ? errorObject.code : undefined,
+		errorType:
+			errorObject && typeof errorObject.type === 'string' ? errorObject.type : undefined,
+		reason: ok ? undefined : reason,
+		message,
+		requestId,
+		data: envelope ? (envelopeData ?? {}) : (object ?? {}),
+		headers,
+		capability,
+	};
+}
+
+/** Whether this failure may be resent under the given policy. */
+export function isRetryable(result: ApiResult, policy: RetryPolicy): boolean {
+	if (policy === 'none' || result.ok) {
+		return false;
+	}
+	const kind = classifyError(result);
+	if (kind === 'too_many_active_tasks') {
+		return false;
+	}
+	if (policy === 'rateLimit') {
+		return kind === 'rate_limited';
+	}
+	return kind === 'network' || result.status === 429 || TRANSIENT_HTTP.has(result.status);
+}
+
+/**
+ * Call the API. HTTP and business failures come back as { ok: false }; nothing throws except a
+ * stopped execution. Transient failures are resent per the retry policy, with the same headers
+ * (so the same Idempotency-Key) every time.
  */
 export async function apiCall(
 	this: ApiContext,
@@ -153,9 +427,8 @@ export async function apiCall(
 	options: ApiCallOptions = {},
 ): Promise<ApiResult> {
 	const base = await resolveBaseUrl.call(this);
-	const retry = options.retry !== false;
+	const policy = options.retry ?? 'safe';
 	const signal = cancelSignal(this);
-	let conflicts = 0;
 
 	for (let attempt = 0; ; attempt++) {
 		const request: IHttpRequestOptions = {
@@ -175,88 +448,67 @@ export async function apiCall(
 			request.abortSignal = signal;
 		}
 
-		let response: FullResponse | undefined;
-		let failure: unknown;
+		let result: ApiResult;
 		try {
-			response = (await this.helpers.httpRequestWithAuthentication.call(
+			const response = (await this.helpers.httpRequestWithAuthentication.call(
 				this,
 				CREDENTIAL_NAME,
 				request,
 			)) as FullResponse;
+			result = readResponse(
+				path,
+				Number(response.statusCode) || 0,
+				isObject(response.headers) ? response.headers : {},
+				response.body,
+				options.capability,
+			);
 		} catch (error) {
-			failure = error;
+			result = {
+				ok: false,
+				status: 0,
+				message: 'Could not reach SparkRay',
+				requestId: '',
+				data: {},
+				headers: {},
+				capability: options.capability,
+				networkError: error instanceof Error ? error.message : String(error),
+			};
 		}
 
-		if (!response) {
-			if (retry && attempt < MAX_RETRIES && !signal?.aborted) {
-				if (await cancellableSleep(this, retryDelayMs(attempt))) {
+		if (attempt < MAX_RETRIES && !signal?.aborted && isRetryable(result, policy)) {
+			const after = retryAfterSeconds(result.headers);
+			if (after === undefined || after <= MAX_RETRY_AFTER_SECONDS) {
+				const delay = after !== undefined ? after * 1000 : backoffMs(attempt);
+				if (await cancellableSleep(this, delay)) {
 					continue;
 				}
 			}
-			throw new NodeApiError(this.getNode(), (failure ?? {}) as JsonObject, {
-				message: 'Could not reach SparkRay',
-				description: `The request to ${base}${path} failed before an answer arrived. A proxy or firewall between n8n and the API may be blocking it.`,
-			});
 		}
-
-		const status = Number(response.statusCode) || 0;
-		const headers = isObject(response.headers) ? response.headers : {};
-		let body = response.body;
-		if (typeof body === 'string') {
-			try {
-				body = JSON.parse(body);
-			} catch {
-				body = undefined;
-			}
-		}
-		const envelope = isObject(body) ? body : undefined;
-		const code = typeof envelope?.code === 'number' ? envelope.code : undefined;
-		const ok = status >= 200 && status < 300 && code === 200 && envelope !== undefined;
-
-		if (!ok && retry && attempt < MAX_RETRIES && !signal?.aborted) {
-			let resend = false;
-			if (code === 409 && options.retryConflictOnce) {
-				conflicts += 1;
-				resend = conflicts <= 1;
-			} else if (code === undefined || !NON_RETRYABLE_CODES.has(code)) {
-				resend = RETRYABLE_HTTP.has(status) || (code !== undefined && RETRYABLE_CODES.has(code));
-			}
-			if (resend && (await cancellableSleep(this, retryDelayMs(attempt, retryAfterOf(headers))))) {
-				continue;
-			}
-		}
-
-		let message = typeof envelope?.msg === 'string' ? envelope.msg : '';
-		if (!ok && !message) {
-			message = envelope
-				? `SparkRay request failed with HTTP ${status}`
-				: `SparkRay answered HTTP ${status} with a body that is not JSON; a proxy between n8n and the API may be intercepting the request`;
-		}
-		return {
-			ok,
-			status,
-			code,
-			message,
-			requestId:
-				typeof envelope?.request_id === 'string'
-					? envelope.request_id
-					: headerValue(headers, 'x-request-id'),
-			data: isObject(envelope?.data) ? envelope.data : {},
-			headers,
-		};
+		return result;
 	}
 }
 
-/** Turn a failed call into the error n8n shows, with what to do about it. */
-export function apiError(context: ApiContext, result: ApiResult, itemIndex?: number): NodeApiError {
-	const recovery =
-		(result.code !== undefined && RECOVERY_BY_CODE[result.code]) ||
-		RECOVERY_BY_CODE[result.status] ||
-		'';
-	const parts = [
-		recovery,
-		`HTTP ${result.status}${result.code !== undefined ? `, code ${result.code}` : ''}.`,
-	];
+/** Turn a failed call into the error n8n shows, with what to do about it and every identifier. */
+export function apiError(
+	context: ApiContext,
+	result: ApiResult,
+	itemIndex?: number,
+	extraDescription?: string,
+): NodeApiError {
+	const kind = classifyError(result);
+	const parts = [extraDescription ?? '', recoveryHint(kind, result.capability)];
+	const codeText = [
+		result.code !== undefined ? `code ${result.code}` : '',
+		result.errorCode ?? '',
+		result.reason ?? '',
+	]
+		.filter(Boolean)
+		.join(', ');
+	parts.push(
+		result.networkError !== undefined
+			? `Network error: ${result.networkError}.`
+			: `HTTP ${result.status}${codeText ? ` (${codeText})` : ''}.`,
+	);
 	if (result.requestId) {
 		parts.push(`Request ID: ${result.requestId}.`);
 	}
@@ -264,22 +516,29 @@ export function apiError(context: ApiContext, result: ApiResult, itemIndex?: num
 		context.getNode(),
 		{
 			message: result.message,
-			code: result.code ?? null,
+			code: result.code ?? result.errorCode ?? null,
 			request_id: result.requestId,
 		} as JsonObject,
 		{
 			message: result.message,
 			description: parts.filter(Boolean).join(' '),
-			httpCode: String(result.status),
+			httpCode: result.status ? String(result.status) : undefined,
 			itemIndex,
 		},
 	);
-	error.context.sparkrayCode = result.code;
-	error.context.requestId = result.requestId;
+	Object.assign(error.context, {
+		sparkrayErrorKind: kind,
+		httpStatus: result.status,
+		sparkrayCode: result.code,
+		errorCode: result.errorCode,
+		errorType: result.errorType,
+		reason: result.reason,
+		requestId: result.requestId,
+	});
 	return error;
 }
 
-/** Like apiCall, but returns `data` and throws a descriptive error on failure. */
+/** Like apiCall, but returns the data and throws a descriptive error on failure. */
 export async function apiRequest(
 	this: ApiContext,
 	method: IHttpRequestMethods,
@@ -301,6 +560,10 @@ export function modelPath(modelId: string): string {
 		.join('/')}`;
 }
 
+export function taskPath(taskId: string, suffix = ''): string {
+	return `/v1/tasks/${encodeURIComponent(taskId)}${suffix}`;
+}
+
 // -- Files ------------------------------------------------------------------
 
 /** PUT the bytes to a signed storage URL. No API key: the URL is its own credential. */
@@ -311,23 +574,27 @@ async function putToSignedUrl(
 	headers: IDataObject,
 	data: Buffer,
 ): Promise<number> {
-	const response = (await this.helpers.httpRequest({
-		method,
-		url,
-		body: data,
-		headers,
-		json: false,
-		returnFullResponse: true,
-		ignoreHttpStatusErrors: true,
-		timeout: UPLOAD_TIMEOUT_MS,
-	})) as FullResponse;
-	return Number(response.statusCode) || 0;
+	try {
+		const response = (await this.helpers.httpRequest({
+			method,
+			url,
+			body: data,
+			headers,
+			json: false,
+			returnFullResponse: true,
+			ignoreHttpStatusErrors: true,
+			timeout: UPLOAD_TIMEOUT_MS,
+		})) as FullResponse;
+		return Number(response.statusCode) || 0;
+	} catch {
+		return 0;
+	}
 }
 
 /**
  * Upload ticket, PUT and commit. Returns the sparkray:// URI that goes into a task's input.
- * The ticket is never retried: each one is a signed write authorisation against a tight
- * per-account limit, and a second ticket does not make the first one usable.
+ * A PUT that fails on the network or with a 5xx restarts the whole ticket flow once; the ticket
+ * request itself is not resent.
  */
 export async function uploadFile(
 	this: IExecuteFunctions,
@@ -335,74 +602,115 @@ export async function uploadFile(
 	contentType: string,
 	itemIndex?: number,
 ): Promise<{ uri: string; fileId: string }> {
-	const ticket = await apiRequest.call(
-		this,
-		'POST',
-		'/api/v1/common/upload-url',
-		{ body: { contentType, bytes: data.length }, retry: false },
-		itemIndex,
-	);
-	const maxBytes = typeof ticket.maxBytes === 'number' ? ticket.maxBytes : undefined;
-	if (maxBytes !== undefined && data.length > maxBytes) {
-		throw new NodeOperationError(
-			this.getNode(),
-			`The file is ${data.length} bytes, but SparkRay accepts at most ${maxBytes} bytes for ${contentType}`,
-			{ itemIndex },
-		);
-	}
-	const uploadUrl = typeof ticket.uploadUrl === 'string' ? ticket.uploadUrl : '';
-	const fileId = typeof ticket.fileId === 'string' ? ticket.fileId : '';
-	if (!uploadUrl || !fileId) {
-		throw new NodeOperationError(this.getNode(), 'SparkRay returned an incomplete upload ticket', {
+	for (let round = 0; ; round++) {
+		const ticket = await apiRequest.call(
+			this,
+			'POST',
+			'/api/v1/common/upload-url',
+			{ body: { contentType, bytes: data.length }, retry: 'none', capability: 'run_models' },
 			itemIndex,
-		});
-	}
-	// Every ticket header goes out exactly as received: Content-Type and Content-Length are part
-	// of the signature.
-	const putHeaders: IDataObject = {};
-	if (isObject(ticket.headers)) {
-		for (const [name, value] of Object.entries(ticket.headers)) {
-			putHeaders[name] = String(value);
+		);
+		const maxBytes = typeof ticket.maxBytes === 'number' ? ticket.maxBytes : undefined;
+		if (maxBytes !== undefined && data.length > maxBytes) {
+			throw new NodeOperationError(
+				this.getNode(),
+				`The file is ${data.length} bytes, but SparkRay accepts at most ${maxBytes} bytes for ${contentType}`,
+				{ itemIndex },
+			);
 		}
-	}
-	const method = (
-		typeof ticket.method === 'string' ? ticket.method.toUpperCase() : 'PUT'
-	) as IHttpRequestMethods;
-	const status = await putToSignedUrl.call(this, method, uploadUrl, putHeaders, data);
-	if (status < 200 || status >= 300) {
-		throw new NodeOperationError(this.getNode(), `Uploading the file failed with HTTP ${status}`, {
+		const uploadUrl = typeof ticket.uploadUrl === 'string' ? ticket.uploadUrl : '';
+		const fileId = typeof ticket.fileId === 'string' ? ticket.fileId : '';
+		if (!uploadUrl || !fileId) {
+			throw new NodeOperationError(
+				this.getNode(),
+				'SparkRay returned an incomplete upload ticket',
+				{ itemIndex },
+			);
+		}
+		// Every ticket header goes out exactly as received: they are part of the signature.
+		const putHeaders: IDataObject = {};
+		if (isObject(ticket.headers)) {
+			for (const [name, value] of Object.entries(ticket.headers)) {
+				putHeaders[name] = String(value);
+			}
+		}
+		const method = (
+			typeof ticket.method === 'string' ? ticket.method.toUpperCase() : 'PUT'
+		) as IHttpRequestMethods;
+		const status = await putToSignedUrl.call(this, method, uploadUrl, putHeaders, data);
+		if (status < 200 || status >= 300) {
+			if (round === 0 && (status === 0 || status >= 500)) {
+				continue;
+			}
+			throw new NodeOperationError(
+				this.getNode(),
+				status
+					? `Uploading the file failed with HTTP ${status}`
+					: 'Uploading the file failed on the network',
+				{ itemIndex, description: 'Run the node again to upload it with a new ticket.' },
+			);
+		}
+		const committed = await apiRequest.call(
+			this,
+			'POST',
+			`/api/v1/files/${encodeURIComponent(fileId)}/commit`,
+			{ capability: 'run_models' },
 			itemIndex,
-			description: 'Run the node again to upload it with a new ticket.',
-		});
-	}
-	const committed = await apiRequest.call(
-		this,
-		'POST',
-		`/api/v1/files/${encodeURIComponent(fileId)}/commit`,
-		{},
-		itemIndex,
-	);
-	const uri = typeof committed.uri === 'string' ? committed.uri : '';
-	if (!uri) {
-		throw new NodeOperationError(
-			this.getNode(),
-			'The upload was committed but no file URI came back',
-			{
-				itemIndex,
-			},
 		);
+		const uri = typeof committed.uri === 'string' ? committed.uri : '';
+		if (!uri) {
+			throw new NodeOperationError(
+				this.getNode(),
+				'The upload was committed but no file URI came back',
+				{ itemIndex },
+			);
+		}
+		return { uri, fileId };
 	}
-	return { uri, fileId };
 }
 
-/** Fetch an output file. The signed URL is the credential; no API key is attached. */
+/** A fresh short-lived link for one task output. Never store or log it. */
+export async function createDownloadUrl(
+	this: IExecuteFunctions,
+	taskId: string,
+	key: string,
+	itemIndex?: number,
+): Promise<string> {
+	const body: IDataObject = { taskId };
+	if (key) {
+		body.key = key;
+	}
+	const data = await apiRequest.call(
+		this,
+		'POST',
+		'/api/v1/common/download-url',
+		{ body, capability: 'read_tasks' },
+		itemIndex,
+	);
+	const url = typeof data.url === 'string' ? data.url : '';
+	if (!url) {
+		throw new NodeOperationError(this.getNode(), 'SparkRay returned no download link', {
+			itemIndex,
+		});
+	}
+	return url;
+}
+
+export interface Downloaded {
+	data: Buffer;
+	contentType: string;
+}
+
+/**
+ * Fetch an output file. The signed URL is the credential; no API key is attached. Returns the
+ * final HTTP status on failure so the caller can fetch a fresh link.
+ */
 export async function downloadFile(
 	this: IExecuteFunctions,
 	url: string,
-	itemIndex?: number,
-): Promise<{ data: Buffer; contentType: string }> {
+): Promise<Downloaded | { status: number; error?: string }> {
 	let lastStatus = 0;
-	let lastFailure: unknown;
+	let lastFailure: string | undefined;
 	for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 		let response: FullResponse | undefined;
 		try {
@@ -416,7 +724,7 @@ export async function downloadFile(
 				timeout: DOWNLOAD_TIMEOUT_MS,
 			})) as FullResponse;
 		} catch (error) {
-			lastFailure = error;
+			lastFailure = error instanceof Error ? error.message : String(error);
 		}
 		if (response) {
 			lastStatus = Number(response.statusCode) || 0;
@@ -426,29 +734,21 @@ export async function downloadFile(
 					? body
 					: body instanceof ArrayBuffer
 						? Buffer.from(body)
-						: Buffer.from(body as Uint8Array);
+						: typeof body === 'string'
+							? Buffer.from(body)
+							: Buffer.from(body as Uint8Array);
 				const headers = isObject(response.headers) ? response.headers : {};
 				return { data, contentType: headerValue(headers, 'content-type') };
 			}
-			if (!RETRYABLE_HTTP.has(lastStatus)) {
+			if (lastStatus !== 429 && !TRANSIENT_HTTP.has(lastStatus)) {
 				break;
 			}
 		}
-		if (attempt < MAX_RETRIES && !(await cancellableSleep(this, retryDelayMs(attempt)))) {
+		if (attempt < MAX_RETRIES && !(await cancellableSleep(this, backoffMs(attempt)))) {
 			break;
 		}
 	}
-	throw new NodeOperationError(
-		this.getNode(),
-		lastStatus
-			? `Downloading the result failed with HTTP ${lastStatus}`
-			: `Downloading the result failed: ${lastFailure instanceof Error ? lastFailure.message : 'network error'}`,
-		{
-			itemIndex,
-			description:
-				'Result links last about 20 minutes. Run Task > Get with this task ID to get fresh links.',
-		},
-	);
+	return { status: lastStatus, error: lastFailure };
 }
 
 // -- Chat (OpenAI-compatible surface) ----------------------------------------
@@ -459,103 +759,29 @@ export interface ChatResult {
 }
 
 /**
- * POST /v1/chat/completions. Errors on this path use the OpenAI shape, not the envelope.
- * Only answers that were certainly not processed are resent; a resend of a completed request
- * under the same key is refused by the API instead of being charged twice.
+ * POST /v1/chat/completions. Every request is a separate paid call that the API does not
+ * deduplicate, so only a 429 rate limit (refused before anything ran) is resent.
  */
 export async function chatCompletion(
 	this: IExecuteFunctions,
 	body: IDataObject,
-	idempotencyKey: string,
 	itemIndex?: number,
 ): Promise<ChatResult> {
-	const base = await resolveBaseUrl.call(this);
-	const signal = cancelSignal(this);
-	for (let attempt = 0; ; attempt++) {
-		const request: IHttpRequestOptions = {
-			method: 'POST',
-			url: `${base}/v1/chat/completions`,
-			headers: {
-				Accept: 'application/json',
-				'User-Agent': USER_AGENT,
-				'Idempotency-Key': idempotencyKey,
-			},
-			body,
-			json: true,
-			returnFullResponse: true,
-			ignoreHttpStatusErrors: true,
-			timeout: CHAT_TIMEOUT_MS,
-		};
-		if (signal) {
-			request.abortSignal = signal;
-		}
-		let response: FullResponse | undefined;
-		let failure: unknown;
-		try {
-			response = (await this.helpers.httpRequestWithAuthentication.call(
-				this,
-				CREDENTIAL_NAME,
-				request,
-			)) as FullResponse;
-		} catch (error) {
-			failure = error;
-		}
-		if (!response) {
-			if (
-				attempt < MAX_RETRIES &&
-				!signal?.aborted &&
-				(await cancellableSleep(this, retryDelayMs(attempt)))
-			) {
-				continue;
-			}
-			throw new NodeApiError(this.getNode(), (failure ?? {}) as JsonObject, {
-				message: 'Could not reach SparkRay',
-				itemIndex,
-			});
-		}
-		const status = Number(response.statusCode) || 0;
-		const headers = isObject(response.headers) ? response.headers : {};
-		let parsed = response.body;
-		if (typeof parsed === 'string') {
-			try {
-				parsed = JSON.parse(parsed);
-			} catch {
-				parsed = undefined;
-			}
-		}
-		if (status >= 200 && status < 300 && isObject(parsed)) {
-			return { body: parsed, headers };
-		}
-		const resendable = status === 429 || status === 502 || status === 503 || status === 504;
-		if (
-			resendable &&
-			attempt < MAX_RETRIES &&
-			!signal?.aborted &&
-			(await cancellableSleep(this, retryDelayMs(attempt, retryAfterOf(headers))))
-		) {
-			continue;
-		}
-		const errorObject = isObject(parsed) && isObject(parsed.error) ? parsed.error : {};
-		const message =
-			typeof errorObject.message === 'string' && errorObject.message
-				? errorObject.message
-				: `Chat request failed with HTTP ${status}`;
-		const requestId = headerValue(headers, 'x-request-id');
-		throw new NodeApiError(
-			this.getNode(),
-			{ message, code: (errorObject.code as string) ?? null } as JsonObject,
-			{
-				message,
-				description: [
-					RECOVERY_BY_CODE[status] ?? '',
-					`HTTP ${status}.`,
-					requestId ? `Request ID: ${requestId}.` : '',
-				]
-					.filter(Boolean)
-					.join(' '),
-				httpCode: String(status),
-				itemIndex,
-			},
+	const result = await apiCall.call(this, 'POST', '/v1/chat/completions', {
+		body,
+		retry: 'rateLimit',
+		timeoutMs: CHAT_TIMEOUT_MS,
+		capability: 'run_models',
+	});
+	if (!result.ok) {
+		throw apiError(
+			this,
+			result,
+			itemIndex,
+			result.networkError !== undefined
+				? 'The chat request may or may not have run; it is not resent automatically because a resend is a second paid request.'
+				: undefined,
 		);
 	}
+	return { body: result.data, headers: result.headers };
 }

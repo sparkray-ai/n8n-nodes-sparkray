@@ -73,7 +73,7 @@ async function currentSchema(context: ILoadOptionsFunctions): Promise<ModelSchem
 	if (!modelId) {
 		return undefined;
 	}
-	const result = await apiCall.call(context, 'GET', modelPath(modelId), { retry: false });
+	const result = await apiCall.call(context, 'GET', modelPath(modelId), { retry: 'none' });
 	if (!result.ok) {
 		if (result.status === 404 || result.status === 400) {
 			return undefined;

@@ -4,7 +4,18 @@ import { DEFAULT_MAX_COST_USD } from './shared/constants';
 
 const MEDIA_RESOURCES = ['image', 'video', 'audio'];
 
+const TASK_STATE_OPTIONS = [
+	{ name: 'Canceled', value: 'canceled' },
+	{ name: 'Expired', value: 'expired' },
+	{ name: 'Failed', value: 'failed' },
+	{ name: 'Queued', value: 'queued' },
+	{ name: 'Running', value: 'running' },
+	{ name: 'Succeeded', value: 'succeeded' },
+];
+
 const showForGenerate = { resource: MEDIA_RESOURCES, operation: ['generate'] };
+/** Paid operations that run the spend guard. */
+const showForPaid = { resource: [...MEDIA_RESOURCES, 'task'], operation: ['generate', 'retry'] };
 /** Generate, plus Model > Get Quote, which prices the same input without running it. */
 const showForInput = {
 	resource: [...MEDIA_RESOURCES, 'model'],
@@ -57,8 +68,14 @@ export const operationProperties: INodeProperties[] = [
 			{
 				name: 'Get Balance',
 				value: 'getBalance',
-				description: 'Get the available, held and total balance in US dollars',
+				description: 'Get the available and held balance in US dollars',
 				action: 'Get the account balance',
+			},
+			{
+				name: 'Get Usage',
+				value: 'getUsage',
+				description: 'Get calls and spend of this API key by day, model and origin',
+				action: 'Get API key usage',
 			},
 		],
 		default: 'getBalance',
@@ -119,7 +136,8 @@ export const operationProperties: INodeProperties[] = [
 			{
 				name: 'Get Quote',
 				value: 'getQuote',
-				description: 'Get the exact price of a request without running it',
+				description:
+					'Get the amount a request would reserve, without running it or reserving anything',
 				action: 'Get a price quote',
 			},
 		],
@@ -133,10 +151,36 @@ export const operationProperties: INodeProperties[] = [
 		displayOptions: { show: { resource: ['task'] } },
 		options: [
 			{
+				name: 'Delete Content',
+				value: 'purge',
+				description:
+					"Permanently delete a finished task's input and output files. Billing records stay. This does not cancel a task.",
+				action: 'Delete the content of a task',
+			},
+			{
+				name: 'Download Output',
+				value: 'downloadOutput',
+				description: 'Download the output files of a succeeded task as binary data',
+				action: 'Download the output of a task',
+			},
+			{
 				name: 'Get',
 				value: 'get',
 				description: 'Get a task, optionally waiting for it and downloading its files',
 				action: 'Get a task',
+			},
+			{
+				name: 'Get Many',
+				value: 'getAll',
+				description: 'Get many tasks created by this API key, newest first',
+				action: 'Get many tasks',
+			},
+			{
+				name: 'Retry',
+				value: 'retry',
+				description:
+					"Create a new paid task from a task's stored request, after checking its price",
+				action: 'Retry a task',
 			},
 		],
 		default: 'get',
@@ -294,16 +338,6 @@ export const inputProperties: INodeProperties[] = [
 		displayOptions: { show: showForInput },
 	},
 	{
-		displayName: 'Max Cost per Item (USD)',
-		name: 'maxCost',
-		type: 'number',
-		typeOptions: { minValue: 0, numberPrecision: 4 },
-		default: DEFAULT_MAX_COST_USD,
-		description:
-			'Every item is priced before it runs. When the quote is higher than this, the node stops with an error and nothing is charged. 0 removes the limit.',
-		displayOptions: { show: showForGenerate },
-	},
-	{
 		displayName: 'Options',
 		name: 'generateOptions',
 		type: 'collection',
@@ -312,13 +346,13 @@ export const inputProperties: INodeProperties[] = [
 		displayOptions: { show: showForGenerate },
 		options: [
 			{
-				displayName: 'Callback URL',
-				name: 'callbackUrl',
+				displayName: 'Custom Idempotency Key',
+				name: 'idempotencyKey',
 				type: 'string',
 				default: '',
-				placeholder: 'e.g. https://example.com/webhook',
+				placeholder: 'e.g. {{ $json.orderId }}',
 				description:
-					'Public HTTPS URL that SparkRay calls once the task finishes, for example the resume URL of a Wait node. Usually combined with Wait for Completion turned off.',
+					'Leave empty to derive a key from the execution, node, item and request. Set a stable value per item (at most 255 characters) to make re-running a whole workflow return the tasks already created instead of creating new ones. A changed request needs a new key.',
 			},
 			{
 				displayName: 'Download Output',
@@ -335,7 +369,7 @@ export const inputProperties: INodeProperties[] = [
 				typeOptions: { minValue: 0 },
 				default: 0,
 				description:
-					"How long to wait for the result. 0 waits until the task's own deadline. The task keeps running after the node stops waiting.",
+					"How long to wait for the result. 0 waits until the task's own deadline plus one minute. The task keeps running after the node stops waiting.",
 			},
 			{
 				displayName: 'Put Output in Field',
@@ -345,15 +379,6 @@ export const inputProperties: INodeProperties[] = [
 				hint: 'The name of the output binary field. More files go to data_1, data_2 and so on.',
 			},
 			{
-				displayName: 'Retention (Seconds)',
-				name: 'retentionSeconds',
-				type: 'number',
-				typeOptions: { minValue: 0 },
-				default: 0,
-				description:
-					"Delete this task's prompt and files sooner than the account default. 0 keeps the account default.",
-			},
-			{
 				displayName: 'Wait for Completion',
 				name: 'waitForCompletion',
 				type: 'boolean',
@@ -361,7 +386,39 @@ export const inputProperties: INodeProperties[] = [
 				description:
 					'Whether to wait for the result. When off, the node returns the task ID at once; fetch the result later with Task > Get.',
 			},
+			{
+				displayName: 'Webhook URL',
+				name: 'callbackUrl',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. https://example.com/webhook',
+				description:
+					'Public HTTPS URL that SparkRay notifies when the task finishes, for example the URL of a SparkRay Trigger node. Usually combined with Wait for Completion turned off.',
+			},
 		],
+	},
+];
+
+export const spendProperties: INodeProperties[] = [
+	{
+		displayName: 'Allow Any Price',
+		name: 'allowAnyPrice',
+		type: 'boolean',
+		default: false,
+		description:
+			'Whether to run at whatever price SparkRay quotes, without a per-item limit. A usable quote is still required, and the task is still created with the quoted amount as its upper bound.',
+		displayOptions: { show: showForPaid },
+	},
+	{
+		displayName: 'Max Cost per Item (USD)',
+		name: 'maxCost',
+		type: 'number',
+		required: true,
+		typeOptions: { minValue: 0, numberPrecision: 4 },
+		default: DEFAULT_MAX_COST_USD,
+		description:
+			'Every item is quoted before it runs. When the quote (its worst case, if the model reports one) is above this, or no usable quote comes back, the item stops with an error and nothing is created or charged. Must be above 0.',
+		displayOptions: { show: { ...showForPaid, allowAnyPrice: [false] } },
 	},
 ];
 
@@ -372,9 +429,11 @@ export const taskProperties: INodeProperties[] = [
 		type: 'string',
 		required: true,
 		default: '',
-		placeholder: 'e.g. job_06gh1kjqt615nyydc4gqyd6nm4',
+		placeholder: 'e.g. sr_0123456789abcdef',
 		description: 'The ID returned when the task was created',
-		displayOptions: { show: { resource: ['task'], operation: ['get'] } },
+		displayOptions: {
+			show: { resource: ['task'], operation: ['get', 'retry', 'purge', 'downloadOutput'] },
+		},
 	},
 	{
 		displayName: 'Options',
@@ -382,8 +441,17 @@ export const taskProperties: INodeProperties[] = [
 		type: 'collection',
 		placeholder: 'Add Option',
 		default: {},
-		displayOptions: { show: { resource: ['task'], operation: ['get'] } },
+		displayOptions: { show: { resource: ['task'], operation: ['get', 'retry'] } },
 		options: [
+			{
+				displayName: 'Custom Idempotency Key',
+				name: 'idempotencyKey',
+				type: 'string',
+				default: '',
+				description:
+					'Leave empty to derive a key from the execution, node, item and request. At most 200 characters.',
+				displayOptions: { show: { '/operation': ['retry'] } },
+			},
 			{
 				displayName: 'Download Output',
 				name: 'downloadOutput',
@@ -398,7 +466,7 @@ export const taskProperties: INodeProperties[] = [
 				typeOptions: { minValue: 0 },
 				default: 0,
 				description:
-					"How long to wait when Wait for Completion is on. 0 waits until the task's own deadline.",
+					"How long to wait when Wait for Completion is on. 0 waits until the task's own deadline plus one minute.",
 			},
 			{
 				displayName: 'Put Output in Field',
@@ -414,6 +482,126 @@ export const taskProperties: INodeProperties[] = [
 				default: false,
 				description:
 					'Whether to wait until the task has finished instead of returning its current state',
+			},
+		],
+	},
+];
+
+export const taskListProperties: INodeProperties[] = [
+	{
+		displayName: 'Return All',
+		name: 'returnAll',
+		type: 'boolean',
+		default: false,
+		description: 'Whether to return all results or only up to a given limit',
+		displayOptions: { show: { resource: ['task'], operation: ['getAll'] } },
+	},
+	{
+		displayName: 'Limit',
+		name: 'limit',
+		type: 'number',
+		typeOptions: { minValue: 1 },
+		default: 50,
+		description: 'Max number of results to return',
+		displayOptions: { show: { resource: ['task'], operation: ['getAll'], returnAll: [false] } },
+	},
+	{
+		displayName: 'Filters',
+		name: 'taskFilters',
+		type: 'collection',
+		placeholder: 'Add Filter',
+		default: {},
+		displayOptions: { show: { resource: ['task'], operation: ['getAll'] } },
+		options: [
+			{
+				displayName: 'Created From',
+				name: 'from',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. 2026-12-01',
+				description: 'Inclusive. An RFC 3339 time or a UTC date (YYYY-MM-DD).',
+			},
+			{
+				displayName: 'Created Before',
+				name: 'to',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. 2026-12-31',
+				description: 'Exclusive. An RFC 3339 time or a UTC date (YYYY-MM-DD).',
+			},
+			{
+				displayName: 'Model IDs',
+				name: 'model',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. alibaba/z-image-turbo/text-to-image',
+				description: 'Comma-separated model IDs',
+			},
+			{
+				displayName: 'States',
+				name: 'state',
+				type: 'multiOptions',
+				options: TASK_STATE_OPTIONS,
+				default: [],
+			},
+		],
+	},
+	{
+		displayName: 'Put Output in Field',
+		name: 'outputBinaryPropertyName',
+		type: 'string',
+		default: 'data',
+		hint: 'The name of the output binary field. More files go to data_1, data_2 and so on.',
+		displayOptions: { show: { resource: ['task'], operation: ['downloadOutput'] } },
+	},
+];
+
+export const usageProperties: INodeProperties[] = [
+	{
+		displayName: 'Filters',
+		name: 'usageFilters',
+		type: 'collection',
+		placeholder: 'Add Filter',
+		default: {},
+		description: 'Without dates, the last 30 days (UTC) are returned',
+		displayOptions: { show: { resource: ['account'], operation: ['getUsage'] } },
+		options: [
+			{
+				displayName: 'From',
+				name: 'from',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. 2026-12-01',
+				description: 'First UTC day (YYYY-MM-DD), inclusive',
+			},
+			{
+				displayName: 'Model IDs',
+				name: 'model',
+				type: 'string',
+				default: '',
+				description: 'Comma-separated model IDs',
+			},
+			{
+				displayName: 'Origin',
+				name: 'origin',
+				type: 'string',
+				default: '',
+				description: 'Only tasks with this origin, as reported in the origins list of the result',
+			},
+			{
+				displayName: 'States',
+				name: 'state',
+				type: 'multiOptions',
+				options: TASK_STATE_OPTIONS,
+				default: [],
+			},
+			{
+				displayName: 'To',
+				name: 'to',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. 2026-12-31',
+				description: 'Last UTC day (YYYY-MM-DD), inclusive',
 			},
 		],
 	},
@@ -444,7 +632,7 @@ export const fileProperties: INodeProperties[] = [
 				default: '',
 				placeholder: 'e.g. image/png',
 				description:
-					'Overrides the MIME type of the binary. Accepted: JPEG, PNG, WebP and GIF images up to 10 MiB; MP4, WebM and MOV video and MP3 and WAV audio up to 90 MiB.',
+					'Overrides the MIME type of the binary. By default it comes from the binary data and its file name.',
 			},
 		],
 	},

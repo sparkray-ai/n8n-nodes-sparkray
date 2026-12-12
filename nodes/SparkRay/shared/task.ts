@@ -3,22 +3,71 @@ import type { IDataObject } from 'n8n-workflow';
 export const ACTIVE_STATES = new Set(['queued', 'running']);
 export const KNOWN_TERMINAL_STATES = new Set(['succeeded', 'failed', 'expired', 'canceled']);
 
-/** The API documents "terminal" as "not queued or running", which also covers future states. */
+/** Terminal = succeeded, failed, expired or canceled. */
 export function isTerminal(state: unknown): boolean {
-	return typeof state === 'string' && state !== '' && !ACTIVE_STATES.has(state);
+	return typeof state === 'string' && KNOWN_TERMINAL_STATES.has(state);
 }
 
+/** `review_pending` on a running or queued task: it exists and is being verified. Keep polling. */
+export function isReviewPending(task: IDataObject): boolean {
+	return task.errorCode === 'review_pending' && !isTerminal(task.state);
+}
+
+/** Keys under which models commonly report their result lists. */
+const OUTPUT_LIST_KEYS = [
+	'assets',
+	'images',
+	'videos',
+	'audios',
+	'outputs',
+	'files',
+	'resultUrls',
+	'urls',
+	'data',
+];
+
+/**
+ * The output entries of a task, as objects with an optional `url` and `key`. The output shape is
+ * model-specific: `assets` objects are the common case, and plain URL lists appear under other keys.
+ */
 export function outputAssets(task: IDataObject): IDataObject[] {
 	const output = task.output;
 	if (!output || typeof output !== 'object' || Array.isArray(output)) {
 		return [];
 	}
-	const assets = (output as IDataObject).assets;
-	if (!Array.isArray(assets)) {
-		return [];
+	for (const name of OUTPUT_LIST_KEYS) {
+		const list = (output as IDataObject)[name];
+		if (!Array.isArray(list) || list.length === 0) {
+			continue;
+		}
+		const entries: IDataObject[] = [];
+		for (const entry of list) {
+			if (typeof entry === 'string' && /^https?:\/\//.test(entry)) {
+				entries.push({ url: entry });
+			} else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+				const object = entry as IDataObject;
+				if (typeof object.url === 'string' || typeof object.key === 'string') {
+					entries.push(object);
+				}
+			}
+		}
+		if (entries.length > 0) {
+			return entries;
+		}
 	}
-	return assets.filter(
-		(asset): asset is IDataObject => !!asset && typeof asset === 'object' && !Array.isArray(asset),
+	return [];
+}
+
+/**
+ * Terminal and downloadable are separate facts: a succeeded task whose content was purged or
+ * expired has no files left.
+ */
+export function isDownloadable(task: IDataObject): boolean {
+	return (
+		task.state === 'succeeded' &&
+		task.contentState !== 'purged' &&
+		task.contentState !== 'expired' &&
+		outputAssets(task).length > 0
 	);
 }
 
@@ -79,21 +128,8 @@ export function binaryKeyFor(base: string, index: number): string {
 
 /** Hints for the failure codes a task can end with. */
 export function taskFailureHint(errorCode: unknown): string {
-	switch (errorCode) {
-		case 'content_rejected':
-			return 'The model declined this request. Unless the model page says refusals are billed, nothing was charged.';
-		case 'invalid_asset':
-			return 'An input file could not be read. Check that links open without a login and that the file type matches the field.';
-		case 'unsupported_combination':
-			return 'No deployment serves this combination of parameters. Change the parameter named in the message, or pick another model.';
-		case 'timeout':
-			return 'The model did not finish in time. Nothing was charged; try again later.';
-		case 'rate_limited':
-		case 'upstream_unavailable':
-		case 'upstream_failed':
-		case 'generation_failed':
-			return 'The generation did not complete and the held amount was released. Running the node again usually works.';
-		default:
-			return 'Failed and expired tasks are normally not charged; the task record shows cost and settled.';
+	if (errorCode === 'submission_rejected') {
+		return 'The task was rejected before it ran and its reservation was released.';
 	}
+	return 'The task record shows cost and settled: once settled is true, cost is the final charge.';
 }

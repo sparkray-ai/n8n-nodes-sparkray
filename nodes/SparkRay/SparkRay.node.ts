@@ -1,4 +1,5 @@
 import type {
+	IDataObject,
 	IExecuteFunctions,
 	INodeExecutionData,
 	INodeType,
@@ -11,11 +12,16 @@ import type { RunContext } from './actions/common';
 import { newRunContext } from './actions/common';
 import { generate, getQuote } from './actions/media';
 import {
+	downloadTaskOutput,
 	getBalance,
 	getManyModels,
+	getManyTasks,
 	getModel,
 	getTask,
+	getUsage,
 	messageModel,
+	purgeTask,
+	retryTask,
 	uploadBinary,
 } from './actions/resources';
 import {
@@ -26,7 +32,10 @@ import {
 	modelProperty,
 	operationProperties,
 	resourceProperty,
+	spendProperties,
+	taskListProperties,
 	taskProperties,
+	usageProperties,
 } from './descriptions';
 import { listSearch, loadOptions, resourceMapping } from './methods';
 import { CREDENTIAL_NAME } from './shared/constants';
@@ -42,13 +51,49 @@ const OPERATIONS: Record<string, Operation> = {
 	'video:generate': generate,
 	'audio:generate': generate,
 	'task:get': getTask,
+	'task:getAll': getManyTasks,
+	'task:retry': retryTask,
+	'task:purge': purgeTask,
+	'task:downloadOutput': downloadTaskOutput,
 	'file:upload': uploadBinary,
 	'model:getAll': getManyModels,
 	'model:get': getModel,
 	'model:getQuote': getQuote,
 	'account:getBalance': getBalance,
+	'account:getUsage': getUsage,
 	'chat:message': messageModel,
 };
+
+const ERROR_CONTEXT_FIELDS = [
+	'taskId',
+	'httpStatus',
+	'sparkrayCode',
+	'errorCode',
+	'errorType',
+	'reason',
+	'requestId',
+	'spendRefusal',
+	'state',
+	'settled',
+	'cost',
+] as const;
+
+/** The output item of a failed item under Continue On Fail: the message and every identifier. */
+export function failedItemJson(error: unknown): IDataObject {
+	const context = ((error as NodeApiError)?.context ?? {}) as IDataObject;
+	const json: IDataObject = {
+		error: error instanceof Error ? error.message : String(error),
+		description: (error as NodeApiError)?.description ?? null,
+		taskId: (context.taskId as string) ?? null,
+	};
+	for (const field of ERROR_CONTEXT_FIELDS) {
+		const value = context[field];
+		if (value !== undefined && value !== null && value !== '' && json[field] === undefined) {
+			json[field] = value;
+		}
+	}
+	return json;
+}
 
 export class SparkRay implements INodeType {
 	description: INodeTypeDescription = {
@@ -59,7 +104,7 @@ export class SparkRay implements INodeType {
 		version: [1],
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
 		description:
-			'Generate images, video and audio and chat with 200+ AI models through SparkRay (sparkray.ai)',
+			'Generate images, video and audio and chat with AI models through SparkRay (sparkray.ai)',
 		defaults: {
 			name: 'SparkRay',
 		},
@@ -77,10 +122,13 @@ export class SparkRay implements INodeType {
 			...operationProperties,
 			modelProperty,
 			...inputProperties,
+			...spendProperties,
 			...taskProperties,
+			...taskListProperties,
 			...fileProperties,
 			...modelListProperties,
 			...chatProperties,
+			...usageProperties,
 		],
 	};
 
@@ -109,13 +157,8 @@ export class SparkRay implements INodeType {
 				}
 			} catch (error) {
 				if (this.continueOnFail()) {
-					const context = (error as NodeApiError).context ?? {};
 					returnData.push({
-						json: {
-							error: (error as Error).message,
-							description: (error as NodeApiError).description ?? null,
-							taskId: (context.taskId as string) ?? null,
-						},
+						json: failedItemJson(error),
 						pairedItem: { item: itemIndex },
 					});
 					continue;
