@@ -48,7 +48,7 @@ export interface IdempotencyParts {
 /**
  * A deterministic Idempotency-Key. Resending the same item (a node retry, a network timeout)
  * yields the same key, so SparkRay returns the task it already created instead of charging twice.
- * A changed input yields a new key. 68 characters, inside the API's 128-character limit.
+ * A changed input yields a new key. 68 characters, inside the API's limits (255 on create, 200 on retry).
  */
 export function idempotencyKey(parts: IdempotencyParts): string {
 	const material = canonicalJson({
