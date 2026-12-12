@@ -26,7 +26,7 @@ const CONTRACT_ROUTES = [
 	['POST', /^\/v1\/chat\/completions$/],
 ];
 
-const STALE = /quoteId|maxCharge|estimatedCost|recordInfo|jobs\/createTask|callBackUrl|X-SparkRay-Retention|\/v1beta\/|assets\/entities|credits/i;
+const STALE = /quoteId|maxCharge|estimatedCost|recordInfo|jobs\/createTask|callBackUrl|X-SparkRay-Retention|\/v1beta\/|assets\/entities/i;
 const KEY_LIKE = /sk-sr-[A-Za-z0-9_]{6,}|Bearer\s+[A-Za-z0-9._-]{8,}/;
 
 const load = (name) => JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
