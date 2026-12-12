@@ -1,0 +1,228 @@
+{
+	"name": "SparkRay: react to a webhook notification (HTTP Request)",
+	"nodes": [
+		{
+			"parameters": {
+				"content": "## React to a finished SparkRay task\n\nFor instances where the SparkRay Trigger node cannot be installed. Built-in nodes cannot reliably check the webhook signature, so this workflow treats every notification as a hint only:\n\n1. It reads `taskId` from the notification and ignores everything else in the body.\n2. It reads the task again with your own key (`GET /v1/tasks/{id}`). A key only sees its own tasks, so a forged ID answers 404.\n3. It continues only from that authoritative record.\n\nCreate a **Bearer Auth** credential with your SparkRay key and select it in **Get Task**. Use this workflow's Production URL as the webhook URL of a task. Dedupe on the `x-sparkray-delivery` header if your next steps are not idempotent.",
+				"width": 440,
+				"height": 520
+			},
+			"id": "5b1c0000-0000-4000-8000-000000000001",
+			"name": "About",
+			"type": "n8n-nodes-base.stickyNote",
+			"typeVersion": 1,
+			"position": [
+				-460,
+				-380
+			]
+		},
+		{
+			"parameters": {
+				"httpMethod": "POST",
+				"path": "sparkray-task",
+				"responseMode": "onReceived",
+				"options": {}
+			},
+			"id": "5b1c0000-0000-4000-8000-000000000002",
+			"name": "Webhook",
+			"type": "n8n-nodes-base.webhook",
+			"typeVersion": 2,
+			"position": [
+				0,
+				0
+			],
+			"webhookId": "5b1c0000-0000-4000-8000-000000009002"
+		},
+		{
+			"parameters": {
+				"conditions": {
+					"options": {
+						"caseSensitive": true,
+						"leftValue": "",
+						"typeValidation": "strict",
+						"version": 2
+					},
+					"conditions": [
+						{
+							"id": "5b1c0000-0000-4000-8000-0000000003e0",
+							"leftValue": "={{ typeof $json.body.taskId === 'string' && $json.body.taskId.startsWith('sr_') }}",
+							"rightValue": "",
+							"operator": {
+								"type": "boolean",
+								"operation": "true",
+								"singleValue": true
+							}
+						}
+					],
+					"combinator": "and"
+				},
+				"options": {}
+			},
+			"id": "5b1c0000-0000-4000-8000-000000000003",
+			"name": "Has Task ID?",
+			"type": "n8n-nodes-base.if",
+			"typeVersion": 2.2,
+			"position": [
+				220,
+				0
+			]
+		},
+		{
+			"parameters": {},
+			"id": "5b1c0000-0000-4000-8000-000000000004",
+			"name": "Ignore",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [
+				440,
+				200
+			]
+		},
+		{
+			"parameters": {
+				"method": "GET",
+				"url": "=https://api.sparkray.ai/v1/tasks/{{ $json.body.taskId }}",
+				"options": {},
+				"authentication": "genericCredentialType",
+				"genericAuthType": "httpBearerAuth"
+			},
+			"id": "5b1c0000-0000-4000-8000-000000000005",
+			"name": "Get Task",
+			"type": "n8n-nodes-base.httpRequest",
+			"typeVersion": 4.2,
+			"position": [
+				440,
+				-100
+			],
+			"credentials": {
+				"httpBearerAuth": {
+					"id": "",
+					"name": "SparkRay Bearer"
+				}
+			}
+		},
+		{
+			"parameters": {
+				"conditions": {
+					"options": {
+						"caseSensitive": true,
+						"leftValue": "",
+						"typeValidation": "strict",
+						"version": 2
+					},
+					"conditions": [
+						{
+							"id": "5b1c0000-0000-4000-8000-0000000003e1",
+							"leftValue": "={{ $json.state === 'succeeded' }}",
+							"rightValue": "",
+							"operator": {
+								"type": "boolean",
+								"operation": "true",
+								"singleValue": true
+							}
+						}
+					],
+					"combinator": "and"
+				},
+				"options": {}
+			},
+			"id": "5b1c0000-0000-4000-8000-000000000006",
+			"name": "Succeeded?",
+			"type": "n8n-nodes-base.if",
+			"typeVersion": 2.2,
+			"position": [
+				660,
+				-100
+			]
+		},
+		{
+			"parameters": {},
+			"id": "5b1c0000-0000-4000-8000-000000000007",
+			"name": "Use the Result",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [
+				880,
+				-200
+			]
+		},
+		{
+			"parameters": {},
+			"id": "5b1c0000-0000-4000-8000-000000000008",
+			"name": "Handle the Failure",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [
+				880,
+				0
+			]
+		}
+	],
+	"connections": {
+		"Webhook": {
+			"main": [
+				[
+					{
+						"node": "Has Task ID?",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Has Task ID?": {
+			"main": [
+				[
+					{
+						"node": "Get Task",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Ignore",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Get Task": {
+			"main": [
+				[
+					{
+						"node": "Succeeded?",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Succeeded?": {
+			"main": [
+				[
+					{
+						"node": "Use the Result",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Handle the Failure",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		}
+	},
+	"settings": {
+		"executionOrder": "v1"
+	},
+	"pinData": {},
+	"meta": {
+		"templateCredsSetupCompleted": false
+	}
+}
