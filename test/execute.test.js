@@ -761,3 +761,73 @@ describe('Package metadata', () => {
 		assert.deepEqual(test.rules.map((rule) => rule.properties.value), [401, 403]);
 	});
 });
+
+describe('Library, remote import and paid rewrites', () => {
+	const run = (params, api) => runNode(fakeExecuteContext({ params, api }));
+	const ok = (data) => response(200, envelope(data));
+
+	it('lists, gets and deletes a saved asset and reads storage limits', async () => {
+		const api = fakeApi({
+			'GET /api/v1/assets': ({ qs }) => {
+				assert.deepEqual(qs, { q: 'cat', kind: 'image', favorite: 'false' });
+				return ok({ items: [{ id: 'ast_1' }, { id: 'ast_2' }] });
+			},
+			'GET /api/v1/assets/ast_1': () => ok({ id: 'ast_1' }),
+			'DELETE /api/v1/assets/ast_1': () => ok({ deleted: true }),
+			'GET /api/v1/assets/usage': () => ok({ count: 2 }),
+		});
+		const params = { resource: 'asset', assetId: 'sparkray://a/ast_1' };
+		const [items] = await run({ ...params, operation: 'getAll', assetQuery: 'cat', assetFilters: { kind: 'image', favorite: false }, limit: 1 }, api);
+		assert.equal(items.length, 1);
+		for (const [operation, field, value] of [['get', 'id', 'ast_1'], ['usage', 'count', 2], ['delete', 'deleted', true]]) {
+			const [[item]] = await run({ ...params, operation }, api);
+			assert.equal(item.json[field], value);
+		}
+		await assert.rejects(run({ ...params, operation: 'delete', assetId: '..' }, api), /valid library ID/);
+	});
+
+	it('paginates Cast only and fetches character metadata', async () => {
+		const api = fakeApi({
+			'GET /api/v1/assets/entities': ({ qs }) => {
+				assert.equal(qs.kind, 'character');
+				return ok(qs.cursor ? { items: [{ id: 'two' }] } : { items: [{ id: 'one' }], nextCursor: 'next' });
+			},
+			'GET /api/v1/assets/entities/one': () => ok({ kind: 'character', name: 'Kai' }),
+		});
+		const [items] = await run({ resource: 'character', operation: 'getAll', returnAll: true }, api);
+		assert.deepEqual(items.map(i => i.json.id), ['one', 'two']);
+		const [[item]] = await run({ resource: 'character', operation: 'get', entityId: 'one' }, api);
+		assert.equal(item.json.name, 'Kai');
+	});
+
+	it('imports public media and weights without local file access', async () => {
+		const params = { resource: 'file', operation: 'import', fileUrl: 'https://example.com/w.safetensors' };
+		const api = fakeApi({ 'POST /api/v1/files/import': ({ body }) => {
+			assert.deepEqual(body, { url: params.fileUrl });
+			return ok({ uri: 'sparkray://f/fil_1' });
+		} });
+		const [[item]] = await run(params, api);
+		assert.equal(item.json.uri, 'sparkray://f/fil_1');
+		await assert.rejects(run({ ...params, fileUrl: 'file:///etc' }, api), /HTTPS/);
+	});
+
+	it('requires consent and an anonymous, affordable offer before the idempotent rewrite', async () => {
+		const params = { resource: 'prompt', operation: 'enhance', enhancePrompt: 'sun', enhanceMaxCost: 0.01 };
+		const api = fakeApi({
+			'GET /console/v1/catalog/prompt-enhance': () => ok({ available: true, maxCostUsd: '0.010' }),
+			'POST /api/v1/prompts/enhance': ({ headers, body }) => {
+				assert.ok(headers['Idempotency-Key']);
+				assert.deepEqual(body, { prompt: 'sun', task: 'text-to-image', approach: 'balanced' });
+				return ok({ prompt: 'sunrise', costUsd: '0.005' });
+			},
+		});
+		await assert.rejects(run(params, api), /Approve/);
+		assert.equal(api.calls.length, 0);
+		params.approveEnhance = true;
+		await assert.rejects(run({ ...params, enhanceMaxCost: 0.001 }, api));
+		assert.equal(api.calls.length, 1);
+		assert.equal(api.calls[0].kind, 'plain');
+		const [[item]] = await run(params, api);
+		assert.equal(item.json.prompt, 'sunrise');
+	});
+});

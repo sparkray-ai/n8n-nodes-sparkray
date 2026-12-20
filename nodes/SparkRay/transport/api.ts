@@ -450,11 +450,11 @@ export async function apiCall(
 
 		let result: ApiResult;
 		try {
-			const response = (await this.helpers.httpRequestWithAuthentication.call(
-				this,
-				CREDENTIAL_NAME,
-				request,
-			)) as FullResponse;
+			const response = (
+				path === '/console/v1/catalog/prompt-enhance'
+					? await this.helpers.httpRequest(request)
+					: await this.helpers.httpRequestWithAuthentication.call(this, CREDENTIAL_NAME, request)
+			) as FullResponse;
 			result = readResponse(
 				path,
 				Number(response.statusCode) || 0,

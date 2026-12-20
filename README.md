@@ -48,7 +48,7 @@ If your instance cannot install community nodes (for example n8n Cloud), use the
 
 Saving the credential reads the model list (`GET /v1/models`). That call is free and needs no key permission, so a failure means the key itself was rejected (HTTP 401) or the key's IP allowlist refused this instance (HTTP 403).
 
-A key has separate permissions: `run_models` (quotes, tasks, chat, uploads), `read_tasks`, `read_usage`, `read_balance` and `purge_tasks`. When an operation fails with "This API key lacks the … permission", enable that permission for the key in the console; adding funds does not help. Consider giving the key used by n8n its own spend cap in the console: automations can run far more often than a person clicks.
+A key has separate permissions: `run_models` (quotes, tasks, chat, uploads), `read_tasks`, `read_usage`, `read_balance` `read_assets`, `manage_assets` and `purge_tasks`. When an operation fails with "This API key lacks the … permission", enable that permission for the key in the console; adding funds does not help. Consider giving the key used by n8n its own spend cap in the console: automations can run far more often than a person clicks.
 
 **SparkRay (sparkray.ai) Webhook API** holds the signing secret for the [SparkRay Trigger](#webhooks).
 
@@ -68,6 +68,11 @@ A key has separate permissions: `run_models` (quotes, tasks, chat, uploads), `re
 | Task | Retry | A new task from a task's stored request, quoted and checked first | Paid |
 | Task | Delete Content | Permanently delete a finished task's input and output files; billing records stay. It does not cancel a task (there is no cancel). | Free |
 | Task | Download Output | The files of a succeeded task, as binary data | Free |
+| Asset | Get Many, Get, Get Usage | Browse saved files, stable references and storage limits | Free |
+| Asset | Delete | Permanently remove an asset and invalidate its reference | Free |
+| Character (Cast) | Get Many, Get | Browse characters and their reference images | Free |
+| File | Import URL | Import remote media or LoRA weights from a direct HTTPS link | Free |
+| Prompt | Enhance | Approve a separate rewrite within a per-item USD cap | Paid |
 | File | Upload | A binary file becomes a `sparkray://f/…` URI to use as model input. Uploads are temporary (at most 24 hours). | Free |
 | Model | Get Many / Get | The catalog with prices; one model with its input schema | Free |
 | Model | Get Quote | What a request would reserve | Free |
@@ -196,3 +201,7 @@ Use of the models is subject to the [SparkRay terms](https://sparkray.ai/legal/t
 ## License
 
 [MIT](LICENSE)
+
+### Library and prompt workflows
+
+Asset lists, reads and permanently deletes saved files, and reports storage usage. Character (Cast) reads characters and their stable reference assets. Use File → Import URL with a direct public HTTPS media or LoRA link. Prompt → Enhance requires a separate paid rewrite approval and a positive per-item USD limit. It checks the published maximum before sending your prompt. Generation is a separate step.

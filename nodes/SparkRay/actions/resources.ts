@@ -1,6 +1,7 @@
 import type { IDataObject, IExecuteFunctions, INodeExecutionData } from 'n8n-workflow';
 import { NodeOperationError } from 'n8n-workflow';
 
+import { checkSpend } from '../shared/quote';
 import { isDownloadable, isSettledForOutput } from '../shared/task';
 import {
 	apiCall,
@@ -497,4 +498,149 @@ export async function messageModel(
 		json.reasoning = reasoning;
 	}
 	return [{ json }];
+}
+
+export async function library(
+	this: IExecuteFunctions,
+	itemIndex: number,
+): Promise<INodeExecutionData[]> {
+	const character = this.getNodeParameter('resource', itemIndex) === 'character';
+	const operation = this.getNodeParameter('operation', itemIndex);
+	const path = character ? '/api/v1/assets/entities' : '/api/v1/assets';
+	const read = { capability: 'read_assets' };
+	if (operation === 'usage') {
+		return [{ json: await apiRequest.call(this, 'GET', path + '/usage', read, itemIndex) }];
+	}
+	if (operation !== 'getAll') {
+		const raw = String(
+			this.getNodeParameter(character ? 'entityId' : 'assetId', itemIndex, ''),
+		).trim();
+		const id = character ? raw : raw.replace(/^sparkray:\/\/a\//, '');
+		if (!/^[a-zA-Z0-9_-]+$/.test(id) || (!character && ['entities', 'usage'].includes(id))) {
+			throw new NodeOperationError(this.getNode(), 'Enter a valid library ID', { itemIndex });
+		}
+		const remove = operation === 'delete';
+		const data = await apiRequest.call(
+			this,
+			remove ? 'DELETE' : 'GET',
+			path + '/' + encodeURIComponent(id),
+			remove ? { capability: 'manage_assets', retry: 'none' } : read,
+			itemIndex,
+		);
+		if (character && data.kind !== 'character')
+			throw new NodeOperationError(this.getNode(), 'This record is not a character', { itemIndex });
+		return [{ json: data }];
+	}
+	const all = this.getNodeParameter('returnAll', itemIndex, false) === true;
+	const limit = all ? Infinity : Number(this.getNodeParameter('limit', itemIndex, 50));
+	const records: INodeExecutionData[] = [];
+	const seen = new Set<string>();
+	let cursor = '';
+	do {
+		const qs: IDataObject = {};
+		if (character) {
+			qs.kind = 'character';
+			qs.limit = Math.min(100, limit - records.length);
+			if (cursor) qs.cursor = cursor;
+		} else {
+			const q = String(this.getNodeParameter('assetQuery', itemIndex, '')).trim();
+			if (q) qs.q = q;
+			const filters = this.getNodeParameter('assetFilters', itemIndex, {}) as IDataObject;
+			for (const field of ['kind', 'model', 'sort', 'source', 'tag']) {
+				const value = String(filters[field] ?? '').trim();
+				if (value) qs[field] = value;
+			}
+			if (typeof filters.favorite === 'boolean') qs.favorite = String(filters.favorite);
+		}
+		const page = await apiRequest.call(this, 'GET', path, { ...read, qs }, itemIndex);
+		const items = Array.isArray(page.items) ? (page.items as IDataObject[]) : [];
+		for (const json of items.slice(0, limit - records.length)) records.push({ json });
+		cursor = character && typeof page.nextCursor === 'string' ? page.nextCursor : '';
+		if (cursor && seen.has(cursor))
+			throw new NodeOperationError(this.getNode(), 'The library returned the same page twice', {
+				itemIndex,
+			});
+		seen.add(cursor);
+	} while (cursor && records.length < limit);
+	return records;
+}
+
+export async function importFile(
+	this: IExecuteFunctions,
+	itemIndex: number,
+): Promise<INodeExecutionData[]> {
+	const url = String(this.getNodeParameter('fileUrl', itemIndex, '')).trim();
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+		if (parsed.protocol !== 'https:' || parsed.username || parsed.password || url.includes('#'))
+			throw new Error();
+	} catch {
+		throw new NodeOperationError(
+			this.getNode(),
+			'Use a direct HTTPS file link without credentials or a fragment',
+			{ itemIndex },
+		);
+	}
+	return [
+		{
+			json: await apiRequest.call(
+				this,
+				'POST',
+				'/api/v1/files/import',
+				{ body: { url }, retry: 'none', capability: 'run_models' },
+				itemIndex,
+			),
+		},
+	];
+}
+
+export async function enhancePrompt(
+	this: IExecuteFunctions,
+	itemIndex: number,
+): Promise<INodeExecutionData[]> {
+	if (this.getNodeParameter('approveEnhance', itemIndex, false) !== true)
+		throw new NodeOperationError(
+			this.getNode(),
+			'Approve the paid rewrite before running this operation',
+			{ itemIndex },
+		);
+	const prompt = String(this.getNodeParameter('enhancePrompt', itemIndex, '')).trim();
+	if (!prompt)
+		throw new NodeOperationError(this.getNode(), 'Enter a prompt to enhance', { itemIndex });
+	const maxCostUsd = this.getNodeParameter('enhanceMaxCost', itemIndex, 0);
+	const offer = await apiRequest.call(
+		this,
+		'GET',
+		'/console/v1/catalog/prompt-enhance',
+		{},
+		itemIndex,
+	);
+	const check = checkSpend(
+		{ amountUsd: offer.available === true ? offer.maxCostUsd : undefined },
+		{ maxCostUsd },
+	);
+	if (!check.ok)
+		throw new NodeOperationError(
+			this.getNode(),
+			check.refusal === 'no_limit' ? 'Set a positive USD limit for the rewrite' : check.message,
+			{ itemIndex },
+		);
+	const task = this.getNodeParameter('enhanceTask', itemIndex, 'text-to-image');
+	const options = this.getNodeParameter('enhanceOptions', itemIndex, {}) as IDataObject;
+	const body: IDataObject = { prompt, task, approach: options.approach || 'balanced' };
+	for (const key of ['look', 'direction', 'model', 'locale', 'language'])
+		if (options[key]) body[key] = options[key];
+	const headers = { 'Idempotency-Key': keyFor.call(this, itemIndex, { op: 'enhance', body }) };
+	return [
+		{
+			json: await apiRequest.call(
+				this,
+				'POST',
+				'/api/v1/prompts/enhance',
+				{ body, headers, retry: 'none', capability: 'run_models' },
+				itemIndex,
+			),
+		},
+	];
 }

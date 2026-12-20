@@ -12,6 +12,9 @@ import type { RunContext } from './actions/common';
 import { newRunContext } from './actions/common';
 import { generate, getQuote } from './actions/media';
 import {
+	library,
+	enhancePrompt,
+	importFile,
 	downloadTaskOutput,
 	getBalance,
 	getManyModels,
@@ -55,6 +58,14 @@ const OPERATIONS: Record<string, Operation> = {
 	'task:retry': retryTask,
 	'task:purge': purgeTask,
 	'task:downloadOutput': downloadTaskOutput,
+	'asset:getAll': library,
+	'asset:get': library,
+	'asset:delete': library,
+	'asset:usage': library,
+	'character:getAll': library,
+	'character:get': library,
+	'prompt:enhance': enhancePrompt,
+	'file:import': importFile,
 	'file:upload': uploadBinary,
 	'model:getAll': getManyModels,
 	'model:get': getModel,
