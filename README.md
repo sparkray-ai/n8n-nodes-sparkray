@@ -18,22 +18,16 @@ This package is published by SparkRay (sparkray.ai) and talks only to `api.spark
 
 ## Install
 
-The package `@sparkray/n8n-nodes-sparkray` is not on the npm registry yet. Today it installs from source on **self-hosted** n8n:
+On **self-hosted** n8n, open **Settings > Community Nodes > Install** and enter `@sparkray/n8n-nodes-sparkray`. The **SparkRay** and **SparkRay Trigger** nodes then appear in the node panel.
+
+For queue mode, or to install without the UI, run this on the main instance and on every worker, then restart n8n:
 
 ```bash
-git clone https://github.com/sparkray-ai/n8n-nodes-sparkray.git
-cd n8n-nodes-sparkray
-npm ci --ignore-scripts
-npm run build
-npm pack                       # writes sparkray-n8n-nodes-sparkray-0.2.0.tgz
-
 mkdir -p ~/.n8n/nodes && cd ~/.n8n/nodes
-npm install /path/to/n8n-nodes-sparkray/sparkray-n8n-nodes-sparkray-0.2.0.tgz
+npm install @sparkray/n8n-nodes-sparkray
 ```
 
-Restart n8n. The **SparkRay** and **SparkRay Trigger** nodes then appear in the node panel. For queue mode, install the package the same way on every worker. To try the node without touching an existing instance, `npm run dev` starts a local n8n with it loaded.
-
-After the first registry release, **Settings > Community Nodes > Install** with `@sparkray/n8n-nodes-sparkray` will work as well.
+To try the node without touching an existing instance, clone this repository and run `npm ci --ignore-scripts && npm run dev`: it starts a local n8n with the node loaded.
 
 If your instance cannot install community nodes (for example n8n Cloud), use the [HTTP Request templates](#instances-without-community-nodes-http-request-templates).
 
