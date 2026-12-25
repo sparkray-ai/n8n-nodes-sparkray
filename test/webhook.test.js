@@ -152,4 +152,20 @@ describe('SparkRay Trigger', () => {
 		assert.equal((await test.call({}, { data: { signingSecret: SECRET } })).status, 'OK');
 		assert.equal((await test.call({}, { data: { signingSecret: ' ' } })).status, 'Error');
 	});
+
+	it('tracks the active webhook URL through webhookMethods lifecycle hooks', async () => {
+		const staticData = {};
+		const hookContext = {
+			getWorkflowStaticData: () => staticData,
+			getNodeWebhookUrl: () => 'https://n8n.example.com/webhook/sparkray',
+		};
+		const { checkExists, create, delete: remove } = new SparkRayTrigger().webhookMethods.default;
+		assert.equal(await checkExists.call(hookContext), false);
+		assert.equal(await create.call(hookContext), true);
+		assert.equal(staticData.webhookUrl, 'https://n8n.example.com/webhook/sparkray');
+		assert.equal(await checkExists.call(hookContext), true);
+		assert.equal(await remove.call(hookContext), true);
+		assert.equal(staticData.webhookUrl, undefined);
+		assert.equal(await checkExists.call(hookContext), false);
+	});
 });

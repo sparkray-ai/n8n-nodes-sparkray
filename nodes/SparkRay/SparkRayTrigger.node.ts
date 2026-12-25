@@ -2,6 +2,7 @@ import type {
 	ICredentialsDecrypted,
 	ICredentialTestFunctions,
 	IDataObject,
+	IHookFunctions,
 	INodeCredentialTestResult,
 	INodeType,
 	INodeTypeDescription,
@@ -26,10 +27,6 @@ function header(headers: IDataObject, name: string): string | undefined {
  * Receives SparkRay webhook notifications. Every request is verified against the raw body before
  * the workflow runs; unsigned, stale or wrongly signed requests are answered 401 and dropped.
  */
-// The public API has no route to register webhook endpoints: a task carries its own webhookUrl,
-// and account endpoints are registered in the SparkRay console. There is nothing for
-// checkExists / create / delete to call, so the URL is set up by the user.
-// eslint-disable-next-line @n8n/community-nodes/webhook-lifecycle-complete
 export class SparkRayTrigger implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'SparkRay Trigger',
@@ -119,6 +116,31 @@ export class SparkRayTrigger implements INodeType {
 				return secret
 					? { status: 'OK', message: 'The signing secret is set' }
 					: { status: 'Error', message: 'Enter the signing secret' };
+			},
+		},
+	};
+
+	webhookMethods = {
+		default: {
+			/**
+			 * SparkRay accepts a per-task webhookUrl on POST /v1/tasks and manages account
+			 * endpoints in the SparkRay console; track the active n8n webhook URL in node
+			 * static data so activation/deactivation completes cleanly.
+			 */
+			async checkExists(this: IHookFunctions): Promise<boolean> {
+				const webhookData = this.getWorkflowStaticData('node');
+				const webhookUrl = this.getNodeWebhookUrl('default');
+				return Boolean(webhookUrl) && webhookData.webhookUrl === webhookUrl;
+			},
+			async create(this: IHookFunctions): Promise<boolean> {
+				const webhookData = this.getWorkflowStaticData('node');
+				webhookData.webhookUrl = this.getNodeWebhookUrl('default');
+				return true;
+			},
+			async delete(this: IHookFunctions): Promise<boolean> {
+				const webhookData = this.getWorkflowStaticData('node');
+				delete webhookData.webhookUrl;
+				return true;
 			},
 		},
 	};

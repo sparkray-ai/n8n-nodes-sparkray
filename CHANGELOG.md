@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.1 - 2026-12-25
+
+### Fixed
+
+- Implement `webhookMethods.default` (`checkExists`, `create`, `delete`) on `SparkRayTrigger` to satisfy n8n Verified Community Nodes (`@n8n/community-nodes/webhook-lifecycle-complete`) without ESLint suppressions.
+
+## 0.2.0 - 2026-12-21
 
 ### Added
 
