@@ -124,15 +124,20 @@ export function resolveConcurrency(raw: unknown): number {
 }
 
 function readBatchConcurrency(context: IExecuteFunctions): number {
-	const direct = context.getNodeParameter('concurrency', 0, null);
-	if (direct !== null && direct !== undefined && direct !== '') {
-		return resolveConcurrency(direct);
-	}
-	for (const group of ['generateOptions', 'taskOptions', 'chatOptions'] as const) {
-		const options = context.getNodeParameter(group, 0, {}) as IDataObject;
-		if (options && typeof options === 'object' && options.concurrency !== undefined) {
-			return resolveConcurrency(options.concurrency);
+	try {
+		const direct = context.getNodeParameter('concurrency', 0, null);
+		if (direct !== null && direct !== undefined && direct !== '') {
+			return resolveConcurrency(direct);
 		}
+		for (const group of ['generateOptions', 'taskOptions', 'chatOptions'] as const) {
+			const options = context.getNodeParameter(group, 0, {}) as IDataObject;
+			if (options && typeof options === 'object' && options.concurrency !== undefined) {
+				return resolveConcurrency(options.concurrency);
+			}
+		}
+	} catch {
+		// Let expression errors on item 0 surface inside the worker try/catch so continueOnFail applies.
+		return DEFAULT_CONCURRENCY;
 	}
 	return DEFAULT_CONCURRENCY;
 }

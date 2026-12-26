@@ -4,7 +4,9 @@ const assert = require('node:assert/strict');
 const { beforeEach, describe, it } = require('node:test');
 
 const { dist, envelope, fakeApi, fakeExecuteContext, fixtures, response, runNode } = require('./helpers');
-const { pollDelayMs, waitForTask } = require(dist('nodes', 'SparkRay', 'actions', 'common.js'));
+const { clearUploadCache, pollDelayMs, waitForTask } = require(
+	dist('nodes', 'SparkRay', 'actions', 'common.js'),
+);
 const { listSearch, loadOptions, resourceMapping } = require(dist('nodes', 'SparkRay', 'methods.js'));
 const { resolveConcurrency } = require(dist('nodes', 'SparkRay', 'SparkRay.node.js'));
 const { sha256Hex } = require(dist('nodes', 'SparkRay', 'shared', 'idempotency.js'));
@@ -97,6 +99,7 @@ function delayMs(ms) {
 
 beforeEach(() => {
 	clearModelCaches();
+	clearUploadCache();
 });
 
 describe('E-01: task polling, Retry-After with positive jitter, progressive cap, and poll hints', () => {
@@ -710,5 +713,155 @@ describe('E-03: sliding concurrency pool preserving pairedItem order and continu
 		assert.ok(started.length <= 3, `expected <= 3 items started, got ${started.length}`);
 		// Sibling items 0 and 2 saw run.aborted before POST /v1/tasks, so 0 tasks were charged!
 		assert.equal(api.calls.filter((c) => c.key === 'POST /v1/tasks').length, 0);
+	});
+
+	it('deduplicates concurrent uploads of the same file via singleflight so Retry On Fail never hits 409', async () => {
+		const sharedPng = Buffer.from('89504e470d0a1a0a0000000d49484452deadbeef', 'hex');
+		let uploadCount = 0;
+		const byIdempotencyKey = new Map();
+		let created = 0;
+		let failItem2Once = true;
+
+		const routes = {
+			[`GET /api/v1/models/${I2V}`]: () => modelResponse(I2V),
+			'POST /api/v1/common/upload-url': async () => {
+				uploadCount += 1;
+				const id = `fil_${uploadCount}`;
+				await delayMs(25);
+				return response(
+					200,
+					envelope({
+						fileId: id,
+						key: `uploads/${id}`,
+						uploadUrl: `https://upload.test/put/${id}`,
+						method: 'PUT',
+						headers: { 'Content-Type': 'image/png', 'Content-Length': String(sharedPng.length) },
+						expiresAt: '2026-12-12T11:00:00Z',
+						maxBytes: 10485760,
+					}),
+				);
+			},
+			'PUT *': () => response(200, ''),
+			'POST /api/v1/files/fil_1/commit': () =>
+				response(200, envelope({ fileId: 'fil_1', status: 'ready', uri: 'sparkray://f/fil_1' })),
+			'POST /api/v1/jobs/quote': () =>
+				response(200, envelope({ model: I2V, currency: 'USD', amountUsd: '0.050000000' })),
+			'POST /v1/tasks': (options) => {
+				const key = options.headers['Idempotency-Key'];
+				const fingerprint = JSON.stringify(options.body);
+				if (options.body.input.prompt === 'shot 2' && failItem2Once) {
+					failItem2Once = false;
+					return response(402, {
+						error: { message: 'insufficient balance', type: 'api_error', code: 'insufficient_balance' },
+					});
+				}
+				const existing = byIdempotencyKey.get(key);
+				if (existing) {
+					if (existing.fingerprint !== fingerprint) {
+						return response(409, {
+							error: {
+								message: 'use a new idempotency key for a different request',
+								type: 'api_error',
+								code: 'idempotency_conflict',
+							},
+						});
+					}
+					return response(202, existing.accepted);
+				}
+				created += 1;
+				const accepted = {
+					taskId: `sr_u_${created}`,
+					id: `sr_u_${created}`,
+					model: I2V,
+					state: 'queued',
+					estimatedCost: options.body.expectedCost,
+					createdAt: CREATED_AT,
+				};
+				byIdempotencyKey.set(key, { fingerprint, accepted });
+				return response(202, accepted);
+			},
+		};
+
+		const makeItems = () =>
+			Array.from({ length: 4 }, () => ({
+				json: {},
+				binary: {
+					photo: { data: sharedPng.toString('base64'), mimeType: 'image/png', fileName: 'ref.png' },
+				},
+			}));
+		const params = (itemIndex) => ({
+			resource: 'video',
+			operation: 'generate',
+			model: { mode: 'id', value: I2V },
+			prompt: `shot ${itemIndex}`,
+			mediaInputs: { input: [{ field: 'image_url', source: 'binary', binaryProperty: 'photo' }] },
+			modelParameters: { mappingMode: 'defineBelow', value: { resolution: '480p' }, schema: [] },
+			additionalParameters: '{}',
+			maxCost: 2,
+			allowAnyPrice: false,
+			generateOptions: { waitForCompletion: false, concurrency: 4 },
+		});
+
+		// First run: all 4 concurrent items share 1 singleflight upload, shot 2 fails with 402.
+		const api1 = fakeApi(routes);
+		await assert.rejects(
+			runNode(fakeExecuteContext({ params, api: api1, items: makeItems(), executionId: 'exec-dedup' })),
+			/insufficient balance/,
+		);
+		assert.equal(uploadCount, 1, '4 concurrent items sharing the same image must upload strictly once');
+		const urisRun1 = api1.calls
+			.filter((c) => c.key === 'POST /v1/tasks')
+			.map((c) => c.options.body.input.image_url);
+		assert.ok(urisRun1.length >= 1);
+		for (const uri of urisRun1) {
+			assert.equal(uri, 'sparkray://f/fil_1');
+		}
+
+		// Retry On Fail (same execution): every item resends the exact same URI & Idempotency-Key -> zero 409!
+		const api2 = fakeApi(routes);
+		const [out] = await runNode(
+			fakeExecuteContext({ params, api: api2, items: makeItems(), executionId: 'exec-dedup' }),
+		);
+		assert.equal(uploadCount, 1, 'retry reuses cached URI without re-uploading');
+		assert.equal(out.length, 4);
+		assert.equal(created, 4);
+		for (const call of api2.calls.filter((c) => c.key === 'POST /v1/tasks')) {
+			assert.equal(call.options.body.input.image_url, 'sparkray://f/fil_1');
+		}
+	});
+
+	it('clones cached model responses so downstream mutation cannot poison the cache, and guards concurrency expression errors under continueOnFail', async () => {
+		const api = fakeApi({
+			[`GET /api/v1/models/${T2I}`]: [modelResponse(T2I)],
+		});
+		const exec = fakeExecuteContext({
+			params: { resource: 'model', operation: 'get', model: { mode: 'id', value: T2I } },
+			api,
+		});
+		const [[first]] = await runNode(exec);
+		first.json.displayName = 'MUTATED';
+		first.json.inputSchema.properties.prompt = { mutated: true };
+
+		const [[second]] = await runNode(exec);
+		assert.notEqual(second.json.displayName, 'MUTATED');
+		assert.notDeepEqual(second.json.inputSchema.properties.prompt, { mutated: true });
+		assert.equal(api.calls.length, 1);
+
+		// An expression error on item 0's generateOptions must not bypass continueOnFail.
+		const badCtx = fakeExecuteContext({
+			params: () => ({}),
+			api: fakeApi({}),
+			items: [{ json: {} }],
+			continueOnFail: true,
+		});
+		badCtx.getNodeParameter = (name) => {
+			if (name === 'generateOptions' || name === 'resource') {
+				throw new Error('expression failed');
+			}
+			return null;
+		};
+		const [[failed]] = await runNode(badCtx);
+		assert.match(failed.json.error, /expression failed/);
+		assert.deepEqual(failed.pairedItem, { item: 0 });
 	});
 });

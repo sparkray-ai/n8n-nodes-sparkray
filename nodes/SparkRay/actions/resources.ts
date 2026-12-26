@@ -304,6 +304,10 @@ export async function uploadBinary(
 
 const LIST_FIELDS_DROPPED = new Set(['inputSchema', 'examples']);
 
+function cloneJson(value: IDataObject): IDataObject {
+	return JSON.parse(JSON.stringify(value)) as IDataObject;
+}
+
 /** Model > Get Many: the catalogue, with prices, filtered by modality and keyword. */
 export async function getManyModels(
 	this: IExecuteFunctions,
@@ -332,7 +336,7 @@ export async function getManyModels(
 					json[key] = value;
 				}
 			}
-			return { json };
+			return { json: cloneJson(json) };
 		});
 }
 
@@ -343,7 +347,8 @@ export async function getModel(
 	run: RunContext,
 ): Promise<INodeExecutionData[]> {
 	const modelId = getModelId.call(this, itemIndex);
-	return [{ json: await getModelDetail.call(this, modelId, run, itemIndex) }];
+	const detail = await getModelDetail.call(this, modelId, run, itemIndex);
+	return [{ json: cloneJson(detail) }];
 }
 
 // -- Account ------------------------------------------------------------------------------

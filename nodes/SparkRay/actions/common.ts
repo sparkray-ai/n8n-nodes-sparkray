@@ -49,6 +49,7 @@ import {
 	taskPath,
 	uploadFile,
 } from '../transport/api';
+import { TtlSingleflightCache } from '../transport/cache';
 
 /** Internal signal thrown only when a sibling item already triggered fail-fast abort. */
 export class SiblingAbortError extends Error {
@@ -120,11 +121,16 @@ const UPLOAD_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const UPLOAD_CACHE_LIMIT = 500;
 
 /**
- * Uploaded files are kept for a day. Reusing the URI when the same bytes are sent again means a
- * "Retry On Fail" resends the identical request, which SparkRay then recognises by its
- * Idempotency-Key instead of rejecting it as a different request.
+ * Uploaded files are kept for a day. Reusing the URI when the same bytes are sent again (and
+ * deduplicating concurrent uploads of the same bytes via singleflight) ensures concurrent items
+ * and "Retry On Fail" send the exact same URI under the same Idempotency-Key instead of tripping
+ * HTTP 409 payload mismatch. Failed uploads are never cached.
  */
-const uploadCache = new Map<string, { uri: string; at: number }>();
+const uploadCache = new TtlSingleflightCache<string>(UPLOAD_CACHE_TTL_MS, UPLOAD_CACHE_LIMIT);
+
+export function clearUploadCache(): void {
+	uploadCache.clear();
+}
 
 export async function uploadCached(
 	this: IExecuteFunctions,
@@ -135,19 +141,10 @@ export async function uploadCached(
 	const digest = sha256Hex(data);
 	const account = await accountFingerprint.call(this);
 	const cacheKey = `${account}:${contentType}:${digest}`;
-	const now = Date.now();
-	const cached = uploadCache.get(cacheKey);
-	if (cached && now - cached.at < UPLOAD_CACHE_TTL_MS) {
-		return { uri: cached.uri, digest };
-	}
-	const { uri } = await uploadFile.call(this, data, contentType, itemIndex);
-	if (uploadCache.size >= UPLOAD_CACHE_LIMIT) {
-		const oldest = uploadCache.keys().next().value;
-		if (oldest !== undefined) {
-			uploadCache.delete(oldest);
-		}
-	}
-	uploadCache.set(cacheKey, { uri, at: now });
+	const uri = await uploadCache.getOrLoad(cacheKey, async () => {
+		const uploaded = await uploadFile.call(this, data, contentType, itemIndex);
+		return uploaded.uri;
+	});
 	return { uri, digest };
 }
 
