@@ -1,6 +1,6 @@
 {
 	"name": "@sparkray/n8n-nodes-sparkray",
-	"version": "0.2.1",
+	"version": "0.2.2",
 	"description": "n8n community node for SparkRay (sparkray.ai): image, video, audio and chat models behind one API, with USD price checks before every paid run.",
 	"license": "MIT",
 	"homepage": "https://github.com/sparkray-ai/n8n-nodes-sparkray#readme",

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2 - 2026-12-26
+
+### Changed
+
+- Hardened polling backoff, jitter, and `Retry-After` handling, added credential-scoped TTL caches for model lookups, and switched multi-item execution to a sliding concurrency pool.
+
+### Fixed
+
+- Deduplicated concurrent binary uploads via singleflight, cloned cached model entries to prevent cross-item mutation, and guarded concurrency parameter reads.
+
 ## 0.2.1 - 2026-12-25
 
 ### Fixed

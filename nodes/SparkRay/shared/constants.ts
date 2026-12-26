@@ -3,7 +3,7 @@ export const CREDENTIAL_NAME = 'sparkRayApi';
 export const DEFAULT_BASE_URL = 'https://api.sparkray.ai';
 
 /** Kept in step with package.json by a unit test. */
-export const PACKAGE_VERSION = '0.2.1';
+export const PACKAGE_VERSION = '0.2.2';
 
 export const USER_AGENT = `SparkRay-n8n/${PACKAGE_VERSION}`;
 
