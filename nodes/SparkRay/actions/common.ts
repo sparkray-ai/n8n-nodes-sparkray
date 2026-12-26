@@ -9,9 +9,14 @@ import { jsonParse, NodeOperationError } from 'n8n-workflow';
 import {
 	DEADLINE_GRACE_SECONDS,
 	DEFAULT_MAX_COST_USD,
+	POLL_ERROR_MAX_MS,
 	POLL_FACTOR,
+	POLL_FAST_CAP_MS,
+	POLL_FAST_WINDOW_MS,
 	POLL_INITIAL_MS,
 	POLL_MAX_MS,
+	POLL_MID_CAP_MS,
+	POLL_MID_WINDOW_MS,
 	TASK_LIFETIME_SECONDS,
 } from '../shared/constants';
 import { idempotencyKey, sha256Hex } from '../shared/idempotency';
@@ -28,28 +33,39 @@ import {
 	outputAssets,
 	taskFailureHint,
 } from '../shared/task';
-import type { ApiResult } from '../transport/api';
+import type { ApiContext, ApiResult } from '../transport/api';
 import {
 	accountFingerprint,
 	apiCall,
 	apiError,
-	apiRequest,
 	cancellableSleep,
 	classifyError,
 	createDownloadUrl,
 	downloadFile,
-	modelPath,
+	getModelDetailCached,
+	pollAfterHintMs,
+	retryAfterDelayMs,
+	retryAfterSeconds,
 	taskPath,
 	uploadFile,
 } from '../transport/api';
 
+/** Internal signal thrown only when a sibling item already triggered fail-fast abort. */
+export class SiblingAbortError extends Error {
+	constructor() {
+		super('Sibling item aborted after fail-fast error');
+		this.name = 'SiblingAbortError';
+	}
+}
 /** State shared by the items of one node execution. */
 export interface RunContext {
 	models: Map<string, Promise<IDataObject>>;
+	aborted: boolean;
+	failFast: boolean;
 }
 
-export function newRunContext(): RunContext {
-	return { models: new Map() };
+export function newRunContext(failFast = true): RunContext {
+	return { models: new Map(), aborted: false, failFast };
 }
 
 export function getModelId(this: IExecuteFunctions, itemIndex: number): string {
@@ -69,7 +85,7 @@ export async function getModelDetail(
 ): Promise<IDataObject> {
 	let pending = run.models.get(modelId);
 	if (!pending) {
-		pending = apiRequest.call(this, 'GET', modelPath(modelId), {}, itemIndex);
+		pending = getModelDetailCached.call(this, modelId, { itemIndex });
 		run.models.set(modelId, pending);
 		// A failed lookup must not stay cached for the next item.
 		pending.catch(() => run.models.delete(modelId));
@@ -311,12 +327,16 @@ export async function quoteAndCheck(
 	modelId: string,
 	input: IDataObject,
 	policy: SpendPolicy,
+	run?: RunContext,
 ): Promise<{ quote: IDataObject; expectedCost: string }> {
 	const result = await apiCall.call(this, 'POST', '/api/v1/jobs/quote', {
 		body: { model: modelId, input },
 		capability: 'run_models',
 	});
 	if (!result.ok) {
+		if (run?.failFast) {
+			run.aborted = true;
+		}
 		const error = apiError(
 			this,
 			result,
@@ -328,6 +348,9 @@ export async function quoteAndCheck(
 	}
 	const check = checkSpend(result.data, policy);
 	if (!check.ok) {
+		if (run?.failFast) {
+			run.aborted = true;
+		}
 		throw spendRefusedError.call(this, check, itemIndex);
 	}
 	return { quote: result.data, expectedCost: check.expectedCost };
@@ -422,29 +445,110 @@ function stillRunningError(
 	return error;
 }
 
+export interface PollDelayParams {
+	attempt: number;
+	elapsedMs: number;
+	intervalMs?: number;
+	maxIntervalMs?: number;
+	random?: () => number;
+}
+
 /**
- * Poll GET /v1/tasks/{id}: start at 2 s, back off to 5 s, stop on a terminal state (with every
- * pending output file resolved). A queued or running task with `review_pending` is being verified
- * and is simply polled further. Network errors, 429 and 5xx count as "not yet" within the deadline.
+ * Compute the next polling sleep duration with +/-25% jitter applied after capping so the cap
+ * never flattens jitter to a constant. Default curve stays snappy (<= 5 s) for the first 15 s,
+ * steps up to 12 s (15-60 s), and caps at 20 s beyond 60 s; custom intervals are respected.
+ */
+export function pollDelayMs(params: PollDelayParams): number {
+	const rand = params.random ?? Math.random;
+	let initial: number;
+	let cap: number;
+	if (params.intervalMs !== undefined && params.intervalMs > 0) {
+		initial = params.intervalMs;
+		cap =
+			params.maxIntervalMs !== undefined && params.maxIntervalMs > 0
+				? Math.max(initial, params.maxIntervalMs)
+				: initial;
+	} else {
+		initial = POLL_INITIAL_MS;
+		if (params.maxIntervalMs !== undefined && params.maxIntervalMs > 0) {
+			cap = params.maxIntervalMs;
+		} else if (params.elapsedMs < POLL_FAST_WINDOW_MS) {
+			cap = POLL_FAST_CAP_MS;
+		} else if (params.elapsedMs < POLL_MID_WINDOW_MS) {
+			cap = POLL_MID_CAP_MS;
+		} else {
+			cap = POLL_MAX_MS;
+		}
+	}
+	const base = Math.min(initial * POLL_FACTOR ** params.attempt, cap);
+	return Math.max(1, Math.round(base * (0.75 + rand() * 0.5)));
+}
+
+export interface WaitForTaskOptions {
+	intervalMs?: number;
+	maxIntervalMs?: number;
+	random?: () => number;
+	now?: () => number;
+	sleepFn?: (context: ApiContext, ms: number) => Promise<boolean>;
+	run?: RunContext;
+}
+
+/**
+ * Poll GET /v1/tasks/{id} without inner retry amplification: start snappy (2 s -> 3 s -> 4.5 s
+ * for the first 15 s), progressively back off up to 20 s with jitter, honor server
+ * `X-SparkRay-Poll-After-Ms` hints, and strictly honor `Retry-After` (with positive jitter) on
+ * 429/503 responses.
  */
 export async function waitForTask(
 	this: IExecuteFunctions,
 	taskId: string,
 	deadlineMs: number,
 	itemIndex: number,
+	options: WaitForTaskOptions = {},
 ): Promise<IDataObject> {
-	let interval = POLL_INITIAL_MS;
+	const random = options.random ?? Math.random;
+	const now = options.now ?? Date.now;
+	const sleepFn = options.sleepFn ?? cancellableSleep;
+	const startedAt = now();
+	let attempt = 0;
+	let consecutiveErrors = 0;
 	let lastState = '';
+
 	for (;;) {
+		if (options.run?.aborted) {
+			throw new SiblingAbortError();
+		}
 		const result: ApiResult = await apiCall.call(this, 'GET', taskPath(taskId), {
 			retry: 'none',
 			capability: 'read_tasks',
 		});
+		const currentNow = now();
+		const elapsedMs = Math.max(0, currentNow - startedAt);
+		let delayMs: number;
+
 		if (result.ok) {
+			consecutiveErrors = 0;
 			lastState = typeof result.data.state === 'string' ? result.data.state : lastState;
 			if (isSettledForOutput(result.data)) {
 				return result.data;
 			}
+			const hasCustomPoll =
+				(options.intervalMs !== undefined && options.intervalMs > 0) ||
+				(options.maxIntervalMs !== undefined && options.maxIntervalMs > 0);
+			const hintMs = hasCustomPoll ? undefined : pollAfterHintMs(result.headers);
+			if (hintMs !== undefined) {
+				// Apply positive jitter (+0..15%) so clients do not resynchronize on server hints.
+				delayMs = Math.max(1, Math.round(hintMs * (1 + random() * 0.15)));
+			} else {
+				delayMs = pollDelayMs({
+					attempt,
+					elapsedMs,
+					intervalMs: options.intervalMs,
+					maxIntervalMs: options.maxIntervalMs,
+					random,
+				});
+			}
+			attempt += 1;
 		} else {
 			const kind = classifyError(result);
 			const transient =
@@ -458,14 +562,31 @@ export async function waitForTask(
 				error.context.taskId = taskId;
 				throw error;
 			}
+			consecutiveErrors += 1;
+			const basePoll = pollDelayMs({
+				attempt,
+				elapsedMs,
+				intervalMs: options.intervalMs,
+				maxIntervalMs: options.maxIntervalMs,
+				random,
+			});
+			const errInitial =
+				options.intervalMs !== undefined && options.intervalMs > 0
+					? options.intervalMs
+					: POLL_INITIAL_MS;
+			const errBase = Math.min(POLL_ERROR_MAX_MS, errInitial * 2 ** (consecutiveErrors - 1));
+			const errDelay = Math.max(1, Math.round(errBase * (0.75 + random() * 0.5)));
+			const retryAfter = retryAfterSeconds(result.headers, currentNow);
+			const retryDelay = retryAfter !== undefined ? retryAfterDelayMs(retryAfter, random) : 0;
+			delayMs = Math.max(basePoll, errDelay, retryDelay);
 		}
-		if (Date.now() + interval > deadlineMs) {
+
+		if (currentNow + delayMs > deadlineMs) {
 			throw stillRunningError.call(this, taskId, lastState, itemIndex, false);
 		}
-		if (!(await cancellableSleep(this, interval))) {
+		if (!(await sleepFn(this, delayMs))) {
 			throw stillRunningError.call(this, taskId, lastState, itemIndex, true);
 		}
-		interval = Math.min(interval * POLL_FACTOR, POLL_MAX_MS);
 	}
 }
 

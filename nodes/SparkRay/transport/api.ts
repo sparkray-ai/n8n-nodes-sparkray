@@ -8,8 +8,14 @@ import type {
 } from 'n8n-workflow';
 import { NodeApiError, NodeOperationError, sleep } from 'n8n-workflow';
 
-import { CREDENTIAL_NAME, DEFAULT_BASE_URL, USER_AGENT } from '../shared/constants';
+import {
+	CREDENTIAL_NAME,
+	DEFAULT_BASE_URL,
+	POLL_HINT_MAX_MS,
+	USER_AGENT,
+} from '../shared/constants';
 import { sha256Hex } from '../shared/idempotency';
+import { catalogListCache, modelDetailCache } from './cache';
 
 export type ApiContext = IExecuteFunctions | ILoadOptionsFunctions;
 
@@ -134,17 +140,58 @@ function headerValue(headers: IDataObject, name: string): string {
 	return typeof raw === 'string' || typeof raw === 'number' ? String(raw) : '';
 }
 
+const MAX_PARSED_RETRY_AFTER_SECONDS = 86_400;
+
 /** Retry-After in seconds (delta-seconds or an HTTP date), or undefined when absent / unreadable. */
 export function retryAfterSeconds(headers: IDataObject, now = Date.now()): number | undefined {
 	const raw = headerValue(headers, 'retry-after').trim();
 	if (!raw) {
 		return undefined;
 	}
-	if (/^\d+$/.test(raw)) {
-		return Number(raw);
+	if (/^\d+(?:\.\d+)?$/.test(raw)) {
+		const parsed = Number(raw);
+		if (!Number.isFinite(parsed)) {
+			return MAX_PARSED_RETRY_AFTER_SECONDS;
+		}
+		return Math.min(Math.max(0, parsed), MAX_PARSED_RETRY_AFTER_SECONDS);
 	}
 	const at = Date.parse(raw);
-	return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : undefined;
+	return Number.isFinite(at)
+		? Math.min(Math.max(0, Math.ceil((at - now) / 1000)), MAX_PARSED_RETRY_AFTER_SECONDS)
+		: undefined;
+}
+
+/**
+ * Convert Retry-After seconds into milliseconds with positive jitter (+0..20%),
+ * guaranteeing we never retry earlier than the server requested while breaking herd alignment.
+ */
+export function retryAfterDelayMs(seconds: number, random: () => number = Math.random): number {
+	const clamped = Number.isFinite(seconds)
+		? Math.min(Math.max(0, seconds), MAX_PARSED_RETRY_AFTER_SECONDS)
+		: MAX_PARSED_RETRY_AFTER_SECONDS;
+	const baseMs = clamped * 1000;
+	if (baseMs === 0) {
+		return 0;
+	}
+	return Math.round(baseMs * (1 + random() * 0.2));
+}
+
+/**
+ * Parse the server's adaptive poll hint header `X-SparkRay-Poll-After-Ms`, clamped to a safe ceiling.
+ */
+export function pollAfterHintMs(headers: IDataObject): number | undefined {
+	const raw = headerValue(headers, 'x-sparkray-poll-after-ms').trim();
+	if (!raw || !/^\d+(?:\.\d+)?$/.test(raw)) {
+		return undefined;
+	}
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed)) {
+		return POLL_HINT_MAX_MS;
+	}
+	if (parsed <= 0) {
+		return undefined;
+	}
+	return Math.min(Math.round(parsed), POLL_HINT_MAX_MS);
 }
 
 export async function resolveBaseUrl(this: ApiContext): Promise<string> {
@@ -154,13 +201,21 @@ export async function resolveBaseUrl(this: ApiContext): Promise<string> {
 }
 
 /**
+ * Stable SHA-256 scope key (`sha256(baseUrl + ":" + apiKey)`) used to isolate process-level
+ * catalog and model-detail caches across different credentials on the same n8n instance.
+ */
+export async function credentialScopeKey(this: ApiContext): Promise<string> {
+	const credentials = await this.getCredentials(CREDENTIAL_NAME);
+	const base = await resolveBaseUrl.call(this);
+	return sha256Hex(`${base}:${String(credentials.apiKey ?? '')}`);
+}
+
+/**
  * A short, non-reversible fingerprint of the account behind the credential, used only to keep
  * cached uploads from being shared between two credentials in the same n8n process.
  */
 export async function accountFingerprint(this: ApiContext): Promise<string> {
-	const credentials = await this.getCredentials(CREDENTIAL_NAME);
-	const base = await resolveBaseUrl.call(this);
-	return sha256Hex(`${base}\n${String(credentials.apiKey ?? '')}`).slice(0, 32);
+	return (await credentialScopeKey.call(this)).slice(0, 32);
 }
 
 // -- Error classification -------------------------------------------------------------------
@@ -478,7 +533,7 @@ export async function apiCall(
 		if (attempt < MAX_RETRIES && !signal?.aborted && isRetryable(result, policy)) {
 			const after = retryAfterSeconds(result.headers);
 			if (after === undefined || after <= MAX_RETRY_AFTER_SECONDS) {
-				const delay = after !== undefined ? after * 1000 : backoffMs(attempt);
+				const delay = after !== undefined ? retryAfterDelayMs(after) : backoffMs(attempt);
 				if (await cancellableSleep(this, delay)) {
 					continue;
 				}
@@ -558,6 +613,49 @@ export function modelPath(modelId: string): string {
 		.split('/')
 		.map((segment) => encodeURIComponent(segment))
 		.join('/')}`;
+}
+
+/**
+ * Fetch GET /api/v1/models through the bounded 5-minute process-level singleflight cache,
+ * strictly isolated by `sha256(baseUrl + ":" + apiKey)`.
+ */
+export async function getCatalogCached(
+	this: ApiContext,
+	qs: IDataObject = {},
+	itemIndex?: number,
+): Promise<IDataObject> {
+	const scope = await credentialScopeKey.call(this);
+	const modality = typeof qs.modality === 'string' ? qs.modality : '';
+	const search = typeof qs.search === 'string' ? qs.search : '';
+	const cacheKey = `${scope}:catalog:${modality}:${search}`;
+	return await catalogListCache.getOrLoad(
+		cacheKey,
+		async () => await apiRequest.call(this, 'GET', '/api/v1/models', { qs }, itemIndex),
+	);
+}
+
+/**
+ * Fetch GET /api/v1/models/{id} through the bounded 10-minute process-level singleflight cache,
+ * strictly isolated by `sha256(baseUrl + ":" + apiKey)`. Failed lookups are never cached.
+ */
+export async function getModelDetailCached(
+	this: ApiContext,
+	modelId: string,
+	options: { retry?: RetryPolicy; itemIndex?: number } = {},
+): Promise<IDataObject> {
+	const scope = await credentialScopeKey.call(this);
+	const cacheKey = `${scope}:model:${modelId}`;
+	return await modelDetailCache.getOrLoad(
+		cacheKey,
+		async () =>
+			await apiRequest.call(
+				this,
+				'GET',
+				modelPath(modelId),
+				options.retry ? { retry: options.retry } : {},
+				options.itemIndex,
+			),
+	);
 }
 
 export function taskPath(taskId: string, suffix = ''): string {
@@ -728,6 +826,7 @@ export async function downloadFile(
 		}
 		if (response) {
 			lastStatus = Number(response.statusCode) || 0;
+			const headers = isObject(response.headers) ? response.headers : {};
 			if (lastStatus >= 200 && lastStatus < 300) {
 				const body = response.body;
 				const data = Buffer.isBuffer(body)
@@ -737,14 +836,23 @@ export async function downloadFile(
 						: typeof body === 'string'
 							? Buffer.from(body)
 							: Buffer.from(body as Uint8Array);
-				const headers = isObject(response.headers) ? response.headers : {};
 				return { data, contentType: headerValue(headers, 'content-type') };
 			}
 			if (lastStatus !== 429 && !TRANSIENT_HTTP.has(lastStatus)) {
 				break;
 			}
-		}
-		if (attempt < MAX_RETRIES && !(await cancellableSleep(this, backoffMs(attempt)))) {
+			if (attempt < MAX_RETRIES) {
+				const after = retryAfterSeconds(headers);
+				if (after !== undefined && after > MAX_RETRY_AFTER_SECONDS) {
+					break;
+				}
+				const delay = after !== undefined ? retryAfterDelayMs(after) : backoffMs(attempt);
+				if (!(await cancellableSleep(this, delay))) {
+					break;
+				}
+				continue;
+			}
+		} else if (attempt < MAX_RETRIES && !(await cancellableSleep(this, backoffMs(attempt)))) {
 			break;
 		}
 	}

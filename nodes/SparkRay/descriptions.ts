@@ -1,6 +1,11 @@
 import type { INodeProperties } from 'n8n-workflow';
 
-import { DEFAULT_MAX_COST_USD } from './shared/constants';
+import {
+	DEFAULT_CONCURRENCY,
+	DEFAULT_MAX_COST_USD,
+	MAX_CONCURRENCY,
+	MIN_CONCURRENCY,
+} from './shared/constants';
 
 const MEDIA_RESOURCES = ['image', 'video', 'audio'];
 
@@ -427,6 +432,15 @@ export const inputProperties: INodeProperties[] = [
 		displayOptions: { show: showForGenerate },
 		options: [
 			{
+				displayName: 'Concurrency',
+				name: 'concurrency',
+				type: 'number',
+				typeOptions: { minValue: MIN_CONCURRENCY, maxValue: MAX_CONCURRENCY },
+				default: DEFAULT_CONCURRENCY,
+				description:
+					'Maximum number of input items processed at the same time (1 to 8). Output order always matches the input order.',
+			},
+			{
 				displayName: 'Custom Idempotency Key',
 				name: 'idempotencyKey',
 				type: 'string',
@@ -524,6 +538,15 @@ export const taskProperties: INodeProperties[] = [
 		default: {},
 		displayOptions: { show: { resource: ['task'], operation: ['get', 'retry'] } },
 		options: [
+			{
+				displayName: 'Concurrency',
+				name: 'concurrency',
+				type: 'number',
+				typeOptions: { minValue: MIN_CONCURRENCY, maxValue: MAX_CONCURRENCY },
+				default: DEFAULT_CONCURRENCY,
+				description:
+					'Maximum number of input items processed at the same time (1 to 8). Output order always matches the input order.',
+			},
 			{
 				displayName: 'Custom Idempotency Key',
 				name: 'idempotencyKey',

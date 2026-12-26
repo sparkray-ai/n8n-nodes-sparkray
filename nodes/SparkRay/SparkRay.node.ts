@@ -9,7 +9,7 @@ import type {
 import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import type { RunContext } from './actions/common';
-import { newRunContext } from './actions/common';
+import { newRunContext, SiblingAbortError } from './actions/common';
 import { generate, getQuote } from './actions/media';
 import {
 	library,
@@ -41,7 +41,12 @@ import {
 	usageProperties,
 } from './descriptions';
 import { listSearch, loadOptions, resourceMapping } from './methods';
-import { CREDENTIAL_NAME } from './shared/constants';
+import {
+	CREDENTIAL_NAME,
+	DEFAULT_CONCURRENCY,
+	MAX_CONCURRENCY,
+	MIN_CONCURRENCY,
+} from './shared/constants';
 
 type Operation = (
 	this: IExecuteFunctions,
@@ -106,6 +111,45 @@ export function failedItemJson(error: unknown): IDataObject {
 	return json;
 }
 
+/** Clamp an optional concurrency setting into [1, 8], defaulting to 4. */
+export function resolveConcurrency(raw: unknown): number {
+	if (raw === undefined || raw === null || raw === '') {
+		return DEFAULT_CONCURRENCY;
+	}
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed)) {
+		return DEFAULT_CONCURRENCY;
+	}
+	return Math.min(MAX_CONCURRENCY, Math.max(MIN_CONCURRENCY, Math.floor(parsed)));
+}
+
+function readBatchConcurrency(context: IExecuteFunctions): number {
+	const direct = context.getNodeParameter('concurrency', 0, null);
+	if (direct !== null && direct !== undefined && direct !== '') {
+		return resolveConcurrency(direct);
+	}
+	for (const group of ['generateOptions', 'taskOptions', 'chatOptions'] as const) {
+		const options = context.getNodeParameter(group, 0, {}) as IDataObject;
+		if (options && typeof options === 'object' && options.concurrency !== undefined) {
+			return resolveConcurrency(options.concurrency);
+		}
+	}
+	return DEFAULT_CONCURRENCY;
+}
+
+function wrapItemError(context: IExecuteFunctions, error: unknown, itemIndex: number): Error {
+	if (error instanceof NodeApiError) {
+		error.context.itemIndex = itemIndex;
+		// Re-wrapping a NodeApiError hands back the same instance, context included.
+		return new NodeApiError(context.getNode(), error as unknown as JsonObject, { itemIndex });
+	}
+	if (error instanceof NodeOperationError) {
+		error.context.itemIndex = itemIndex;
+		return new NodeOperationError(context.getNode(), error, { itemIndex });
+	}
+	return new NodeOperationError(context.getNode(), error as Error, { itemIndex });
+}
+
 export class SparkRay implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'SparkRay',
@@ -147,46 +191,86 @@ export class SparkRay implements INodeType {
 
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
-		const returnData: INodeExecutionData[] = [];
-		const run = newRunContext();
+		if (items.length === 0) {
+			return [[]];
+		}
+		const continueOnFail = this.continueOnFail();
+		const run = newRunContext(!continueOnFail);
+		const concurrency = Math.min(items.length, readBatchConcurrency(this));
+		const resultsByItem: (INodeExecutionData[] | undefined)[] = new Array(items.length);
 
-		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
-			try {
-				const resource = this.getNodeParameter('resource', itemIndex) as string;
-				const operation = this.getNodeParameter('operation', itemIndex) as string;
-				const handler = OPERATIONS[`${resource}:${operation}`];
-				if (!handler) {
-					throw new NodeOperationError(
-						this.getNode(),
-						`The operation "${operation}" is not supported for "${resource}"`,
-						{ itemIndex },
-					);
+		let nextIndex = 0;
+		let fatalFailure: { itemIndex: number; error: Error } | undefined;
+
+		const worker = async (): Promise<void> => {
+			for (;;) {
+				if (run.aborted) {
+					return;
 				}
-				const results = await handler.call(this, itemIndex, run);
-				for (const result of results) {
-					returnData.push({ ...result, pairedItem: { item: itemIndex } });
+				const itemIndex = nextIndex++;
+				if (itemIndex >= items.length) {
+					return;
 				}
-			} catch (error) {
-				if (this.continueOnFail()) {
-					returnData.push({
-						json: failedItemJson(error),
-						pairedItem: { item: itemIndex },
-					});
-					continue;
+				try {
+					const resource = this.getNodeParameter('resource', itemIndex) as string;
+					const operation = this.getNodeParameter('operation', itemIndex) as string;
+					const handler = OPERATIONS[`${resource}:${operation}`];
+					if (!handler) {
+						throw new NodeOperationError(
+							this.getNode(),
+							`The operation "${operation}" is not supported for "${resource}"`,
+							{ itemIndex },
+						);
+					}
+					const results = await handler.call(this, itemIndex, run);
+					if (!run.aborted) {
+						resultsByItem[itemIndex] = results.map((result) => ({
+							...result,
+							pairedItem: { item: itemIndex },
+						}));
+					}
+				} catch (error) {
+					if (error instanceof SiblingAbortError) {
+						return;
+					}
+					if (continueOnFail) {
+						resultsByItem[itemIndex] = [
+							{
+								json: failedItemJson(error),
+								pairedItem: { item: itemIndex },
+							},
+						];
+						continue;
+					}
+					run.aborted = true;
+					const wrapped = wrapItemError(this, error, itemIndex);
+					if (!fatalFailure || itemIndex < fatalFailure.itemIndex) {
+						fatalFailure = { itemIndex, error: wrapped };
+					}
+					return;
 				}
-				if (error instanceof NodeApiError) {
-					error.context.itemIndex = itemIndex;
-					// Re-wrapping a NodeApiError hands back the same instance, context included.
-					throw new NodeApiError(this.getNode(), error as unknown as JsonObject, { itemIndex });
-				}
-				if (error instanceof NodeOperationError) {
-					error.context.itemIndex = itemIndex;
-					throw new NodeOperationError(this.getNode(), error, { itemIndex });
-				}
-				throw new NodeOperationError(this.getNode(), error as Error, { itemIndex });
 			}
+		};
+
+		const workers: Promise<void>[] = [];
+		for (let slot = 0; slot < concurrency; slot++) {
+			workers.push(worker());
+		}
+		await Promise.all(workers);
+
+		if (fatalFailure) {
+			throw fatalFailure.error;
 		}
 
+		const returnData: INodeExecutionData[] = [];
+		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+			const batch = resultsByItem[itemIndex];
+			if (batch) {
+				for (const item of batch) {
+					returnData.push(item);
+				}
+			}
+		}
 		return [returnData];
 	}
 }

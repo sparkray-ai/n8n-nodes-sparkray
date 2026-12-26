@@ -4,14 +4,16 @@ import type {
 	INodeListSearchItems,
 	INodeListSearchResult,
 	INodePropertyOptions,
+	JsonObject,
 	ResourceMapperFields,
 } from 'n8n-workflow';
+import { NodeApiError } from 'n8n-workflow';
 
 import { MODALITY_BY_RESOURCE } from './shared/constants';
 import { formatUsd } from './shared/quote';
 import type { ModelSchema } from './shared/schema';
 import { mapperFields, mediaFields, promptFieldOf } from './shared/schema';
-import { apiCall, apiError, apiRequest, modelPath } from './transport/api';
+import { getCatalogCached, getModelDetailCached } from './transport/api';
 
 const UNIT_LABELS: Record<string, string> = {
 	per_image: '/image',
@@ -73,14 +75,16 @@ async function currentSchema(context: ILoadOptionsFunctions): Promise<ModelSchem
 	if (!modelId) {
 		return undefined;
 	}
-	const result = await apiCall.call(context, 'GET', modelPath(modelId), { retry: 'none' });
-	if (!result.ok) {
-		if (result.status === 404 || result.status === 400) {
+	try {
+		const data = await getModelDetailCached.call(context, modelId, { retry: 'none' });
+		return data.inputSchema as ModelSchema | undefined;
+	} catch (error) {
+		const status = Number((error as NodeApiError)?.context?.httpStatus ?? 0);
+		if (status === 404 || status === 400) {
 			return undefined;
 		}
-		throw apiError(context, result);
+		throw new NodeApiError(context.getNode(), error as unknown as JsonObject);
 	}
-	return result.data.inputSchema as ModelSchema | undefined;
 }
 
 export const listSearch = {
@@ -88,10 +92,8 @@ export const listSearch = {
 	async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
 		const resource = String(this.getCurrentNodeParameter('resource') ?? '');
 		const modality = MODALITY_BY_RESOURCE[resource];
-		// The catalogue is not paginated and returns every match at once.
-		const data = await apiRequest.call(this, 'GET', '/api/v1/models', {
-			qs: modality ? { modality } : {},
-		});
+		// Cached for 5 minutes per credential scope so search keystrokes filter locally.
+		const data = await getCatalogCached.call(this, modality ? { modality } : {});
 		const items = Array.isArray(data.items) ? (data.items as IDataObject[]) : [];
 		const needle = (filter ?? '').trim();
 		const results: INodeListSearchItems[] = items

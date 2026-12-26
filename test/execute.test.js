@@ -1,9 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { describe, it } = require('node:test');
+const { beforeEach, describe, it } = require('node:test');
 
-const { envelope, fakeApi, fakeExecuteContext, fixtures, response, runNode } = require('./helpers');
+const { dist, envelope, fakeApi, fakeExecuteContext, fixtures, response, runNode } = require('./helpers');
+const { clearModelCaches } = require(dist('nodes', 'SparkRay', 'transport', 'cache.js'));
+
+beforeEach(() => {
+	clearModelCaches();
+});
 
 const T2I = 'alibaba/z-image-turbo/text-to-image';
 const I2V = 'bytedance/seedance-1.5-pro/image-to-video';
@@ -409,7 +414,20 @@ describe('Generate: several items', () => {
 			assert.equal(error.context.itemIndex, 1);
 			return true;
 		});
-		assert.equal(server.created(), 1);
+		// Under default sliding concurrency, fail-fast aborts before unsubmitted siblings charge.
+		assert.equal(server.created(), 0);
+
+		// With concurrency=1, item 0 completes and item 1 stops before item 2 starts.
+		const serialServer = taskServer();
+		const serialApi = fakeApi(serialServer.routes);
+		const serialParams = (itemIndex) =>
+			imageParams({ maxCost: itemIndex === 1 ? 0.001 : 2, generateOptions: { concurrency: 1 } });
+		await assert.rejects(runNode(fakeExecuteContext({ params: serialParams, api: serialApi, items })), (error) => {
+			assert.match(error.message, /above the limit/);
+			assert.equal(error.context.itemIndex, 1);
+			return true;
+		});
+		assert.equal(serialServer.created(), 1);
 	});
 
 	it('re-running after a partial failure creates only the missing tasks', async () => {

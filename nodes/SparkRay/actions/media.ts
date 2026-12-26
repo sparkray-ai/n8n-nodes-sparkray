@@ -21,6 +21,7 @@ import {
 interface GenerateOptions {
 	binaryPropertyName?: string;
 	callbackUrl?: string;
+	concurrency?: number;
 	downloadOutput?: boolean;
 	idempotencyKey?: string;
 	maxWaitTime?: number;
@@ -50,7 +51,7 @@ export async function generate(
 	const wait = options.waitForCompletion !== false;
 	const binaryBase = options.binaryPropertyName?.trim() || 'data';
 
-	const { expectedCost } = await quoteAndCheck.call(this, itemIndex, modelId, input, policy);
+	const { expectedCost } = await quoteAndCheck.call(this, itemIndex, modelId, input, policy, run);
 
 	// The key covers everything SparkRay compares (model, input, expectedCost, webhook URL) plus
 	// where in the workflow this item is, with uploaded files identified by their bytes.
@@ -71,6 +72,9 @@ export async function generate(
 	const body: IDataObject = { model: modelId, input, expectedCost };
 	if (webhookUrl) {
 		body.webhookUrl = webhookUrl;
+	}
+	if (run.aborted) {
+		return [];
 	}
 	// Resent on network errors, 429 and 5xx under the same key, so the server returns the task it
 	// may already have created instead of a second one. A 409 (price changed, or this key used for
@@ -108,6 +112,7 @@ export async function generate(
 		taskId,
 		waitDeadline(Number(options.maxWaitTime) || 0, created),
 		itemIndex,
+		{ run },
 	);
 	if (task.state !== 'succeeded') {
 		throw taskFailedError.call(this, task, itemIndex);

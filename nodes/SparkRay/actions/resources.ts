@@ -8,7 +8,7 @@ import {
 	apiError,
 	apiRequest,
 	chatCompletion,
-	modelPath,
+	getCatalogCached,
 	taskPath,
 	uploadFile,
 } from '../transport/api';
@@ -16,6 +16,7 @@ import type { RunContext } from './common';
 import {
 	checkKeyLength,
 	downloadOutputs,
+	getModelDetail,
 	getModelId,
 	keyFor,
 	parseJsonObject,
@@ -66,6 +67,7 @@ async function finishTask(
 	options: TaskOptions,
 	itemIndex: number,
 	failOnFailure: boolean,
+	run?: RunContext,
 ): Promise<INodeExecutionData[]> {
 	const taskId = String(task.taskId ?? '');
 	if (options.waitForCompletion === true && !isSettledForOutput(task)) {
@@ -74,6 +76,7 @@ async function finishTask(
 			taskId,
 			waitDeadline(Number(options.maxWaitTime) || 0, task),
 			itemIndex,
+			{ run },
 		);
 		if (failOnFailure && task.state !== 'succeeded') {
 			throw taskFailedError.call(this, task, itemIndex);
@@ -91,11 +94,12 @@ async function finishTask(
 export async function getTask(
 	this: IExecuteFunctions,
 	itemIndex: number,
+	run: RunContext,
 ): Promise<INodeExecutionData[]> {
 	const taskId = taskIdParameter.call(this, itemIndex);
 	const options = this.getNodeParameter('taskOptions', itemIndex, {}) as TaskOptions;
 	const task = await readTask.call(this, taskId, itemIndex);
-	return await finishTask.call(this, task, options, itemIndex, false);
+	return await finishTask.call(this, task, options, itemIndex, false, run);
 }
 
 interface TaskFilters {
@@ -193,6 +197,7 @@ const RETRY_KEY_MAX = 200;
 export async function retryTask(
 	this: IExecuteFunctions,
 	itemIndex: number,
+	run: RunContext,
 ): Promise<INodeExecutionData[]> {
 	const policy = spendPolicy.call(this, itemIndex);
 	const taskId = taskIdParameter.call(this, itemIndex);
@@ -216,6 +221,7 @@ export async function retryTask(
 		model,
 		input as IDataObject,
 		policy,
+		run,
 	);
 	const idempotencyKey = keyFor.call(
 		this,
@@ -224,6 +230,9 @@ export async function retryTask(
 		options.idempotencyKey,
 	);
 	checkKeyLength.call(this, idempotencyKey, RETRY_KEY_MAX, itemIndex);
+	if (run.aborted) {
+		return [];
+	}
 	const result = await apiCall.call(this, 'POST', '/api/v1/jobs/retry', {
 		body: { taskId, expectedCost },
 		headers: { 'Idempotency-Key': idempotencyKey },
@@ -239,8 +248,7 @@ export async function retryTask(
 	if (options.waitForCompletion !== true || !newTaskId) {
 		return [{ json: created }];
 	}
-	const task = await readTask.call(this, newTaskId, itemIndex);
-	return await finishTask.call(this, task, options, itemIndex, true);
+	return await finishTask.call(this, created, options, itemIndex, true, run);
 }
 
 /** Task > Download Output: every output file of a succeeded task, as binary data. */
@@ -305,15 +313,11 @@ export async function getManyModels(
 	const search = String(this.getNodeParameter('search', itemIndex, '')).trim();
 	const returnAll = this.getNodeParameter('returnAll', itemIndex, false) as boolean;
 	const limit = returnAll ? Infinity : Number(this.getNodeParameter('limit', itemIndex, 50));
-	const data = await apiRequest.call(
+	const data = await getCatalogCached.call(
 		this,
-		'GET',
-		'/api/v1/models',
 		{
-			qs: {
-				...(modality !== 'all' ? { modality } : {}),
-				...(search ? { search } : {}),
-			},
+			...(modality !== 'all' ? { modality } : {}),
+			...(search ? { search } : {}),
 		},
 		itemIndex,
 	);
@@ -339,12 +343,7 @@ export async function getModel(
 	run: RunContext,
 ): Promise<INodeExecutionData[]> {
 	const modelId = getModelId.call(this, itemIndex);
-	let pending = run.models.get(modelId);
-	if (!pending) {
-		pending = apiRequest.call(this, 'GET', modelPath(modelId), {}, itemIndex);
-		run.models.set(modelId, pending);
-	}
-	return [{ json: await pending }];
+	return [{ json: await getModelDetail.call(this, modelId, run, itemIndex) }];
 }
 
 // -- Account ------------------------------------------------------------------------------
@@ -438,6 +437,7 @@ function messageText(message: IDataObject | undefined): string {
 export async function messageModel(
 	this: IExecuteFunctions,
 	itemIndex: number,
+	run: RunContext,
 ): Promise<INodeExecutionData[]> {
 	const modelId = getModelId.call(this, itemIndex);
 	const prompt = String(this.getNodeParameter('chatPrompt', itemIndex, ''));
@@ -473,6 +473,9 @@ export async function messageModel(
 		});
 	}
 
+	if (run.aborted) {
+		return [];
+	}
 	const { body: response, headers } = await chatCompletion.call(this, body, itemIndex);
 
 	const taskId = headerText(headers, 'x-sparkray-task-id');
@@ -598,6 +601,7 @@ export async function importFile(
 export async function enhancePrompt(
 	this: IExecuteFunctions,
 	itemIndex: number,
+	run: RunContext,
 ): Promise<INodeExecutionData[]> {
 	if (this.getNodeParameter('approveEnhance', itemIndex, false) !== true)
 		throw new NodeOperationError(
@@ -631,6 +635,9 @@ export async function enhancePrompt(
 	const body: IDataObject = { prompt, task, approach: options.approach || 'balanced' };
 	for (const key of ['look', 'direction', 'model', 'locale', 'language'])
 		if (options[key]) body[key] = options[key];
+	if (run.aborted) {
+		return [];
+	}
 	const headers = { 'Idempotency-Key': keyFor.call(this, itemIndex, { op: 'enhance', body }) };
 	return [
 		{
